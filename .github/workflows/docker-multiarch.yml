@@ -271,6 +271,14 @@ jobs:
       - name: Build and push per-arch image
         id: build
         uses: docker/build-push-action@v6
+        env:
+          # The action uploads its build record as a `<repo>~<id>.dockerbuild`
+          # artifact by default. When release.yml calls this workflow on a
+          # dispatched release, that artifact lands in the release run, and the
+          # Create Release job's download-all step cannot fetch it ("Artifact
+          # download failed after 5 retries"), so v0.1.15-rc.3 and rc.4 built
+          # everything and published no release. Nothing reads the record.
+          DOCKER_BUILD_RECORD_UPLOAD: "false"
         with:
           context: .
           file: Dockerfile.scratch
