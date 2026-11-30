@@ -11,6 +11,7 @@ mod input;
 mod messages;
 mod next_steps;
 mod render;
+mod stop;
 
 use dioxus::prelude::*;
 use pentest_core::matrix::{
@@ -97,14 +98,49 @@ fn turn_stopped_after(was_stopped: bool, status: AgentStatus) -> bool {
     }
 }
 
-/// Whether the transcript "Stopped" flag survives the resolution of a stop
-/// request. Only a server-confirmed halt (`Ok(true)`) keeps the optimistic
-/// flag: `Ok(false)` (the server answered, nothing was in flight) and
-/// `Err(..)` (the request never reached an answering server — the turn may
-/// still be running) must clear it, so the operator is never shown a false
-/// "Stopped" while the turn keeps working the target (pick#490 guardrail).
-fn keep_stopped_flag(outcome: &Result<bool, pentest_core::error::Error>) -> bool {
-    matches!(outcome, Ok(true))
+/// The panel signals the Stop control reads and writes (see [`stop::StopState`]).
+#[derive(Clone, Copy)]
+struct StopSignals {
+    stop_pending: Signal<bool>,
+    agent_thinking: Signal<bool>,
+    agent_status_text: Signal<String>,
+    turn_stopped: Signal<bool>,
+    chat_notice: Signal<Option<ChatNotice>>,
+    conversation_id: Signal<Option<String>>,
+    turn_seq: Signal<u64>,
+}
+
+impl stop::StopState for StopSignals {
+    fn stop_pending(&self) -> bool {
+        *self.stop_pending.peek()
+    }
+    fn agent_thinking(&self) -> bool {
+        *self.agent_thinking.peek()
+    }
+    fn status_text(&self) -> String {
+        self.agent_status_text.peek().clone()
+    }
+    fn conversation_id(&self) -> Option<String> {
+        self.conversation_id.peek().clone()
+    }
+    fn turn(&self) -> u64 {
+        *self.turn_seq.peek()
+    }
+    fn set_stop_pending(&mut self, pending: bool) {
+        self.stop_pending.set(pending);
+    }
+    fn set_agent_thinking(&mut self, thinking: bool) {
+        self.agent_thinking.set(thinking);
+    }
+    fn set_status_text(&mut self, text: String) {
+        self.agent_status_text.set(text);
+    }
+    fn set_turn_stopped(&mut self, stopped: bool) {
+        self.turn_stopped.set(stopped);
+    }
+    fn set_notice(&mut self, notice: Option<ChatNotice>) {
+        self.chat_notice.set(notice);
+    }
 }
 
 /// Merge server-truth messages with any local-only (`local-*`) messages the user
@@ -212,8 +248,9 @@ async fn apply_outcome(
         // tracing layer ignores events), so capture the coarse failure as an
         // issue here. Only a stable kind + a short non-PII reason are passed
         // (never a host, argument, or scan output).
-        let (kind, detail) = notice.kind.telemetry();
-        pentest_core::telemetry::capture_agent_error(kind, detail);
+        if let Some((kind, detail)) = notice.kind.telemetry() {
+            pentest_core::telemetry::capture_agent_error(kind, detail);
+        }
         chat_notice.set(Some(notice));
     }
 
@@ -428,7 +465,11 @@ pub fn ChatPanel(props: ChatPanelProps) -> Element {
     let mut turn_stopped = use_signal(|| false);
     // A Stop request is in flight. Makes Stop idempotent: pressing it again
     // while the server is still answering is a no-op.
-    let mut stop_pending = use_signal(|| false);
+    let stop_pending = use_signal(|| false);
+    // Turn counter (see stop::StopState::turn): bumped on every send and every
+    // reset of the turn state, never by the stream. A Stop result is applied
+    // only if the counter is unchanged since the press.
+    let mut turn_seq = use_signal(|| 0u64);
     let mut error_msg = use_signal(|| None::<String>);
     // Subtle inline notice driven by the stream applier — distinct from
     // `error_msg` (which renders the loud red banner for call-failures). Used for
@@ -1172,6 +1213,7 @@ pub fn ChatPanel(props: ChatPanelProps) -> Element {
             agent_thinking.set(false);
             agent_status_text.set(String::new());
             turn_stopped.set(false);
+            turn_seq.with_mut(|n| *n = n.wrapping_add(1));
 
             if let Some(ref ag) = agent {
                 let stored_cid = agent_conversations.peek().get(&ag.id).cloned();
@@ -1230,6 +1272,7 @@ pub fn ChatPanel(props: ChatPanelProps) -> Element {
             chat_notice.set(None);
             // A new turn starts: drop the previous turn's "Stopped" state.
             turn_stopped.set(false);
+            turn_seq.with_mut(|n| *n = n.wrapping_add(1));
 
             spawn(async move {
                 // Telemetry (#278): time the user's "send" action as a ui.action
@@ -1302,110 +1345,46 @@ pub fn ChatPanel(props: ChatPanelProps) -> Element {
 
     // Handler: stop an in-flight agent turn (pick#490).
     //
-    // (1) Immediately returns local control: re-enables the input (it is gated
-    //     on `agent_thinking`) and clears "Responding...". The partially
-    //     streamed text already lives in `messages` and is never discarded.
-    // (2) Cuts the server-side turn via the Matrix `stopAgentStream` mutation
-    //     (matrix#4684): the server halts the turn, recalls in-flight connector
-    //     jobs, and publishes CANCELLED -> IDLE on the stream, which confirms
-    //     the transcript "Stopped" marker.
-    // (3) Honest status: the optimistic "Stopped" flag is only kept when the
-    //     server CONFIRMS a halt. If it reports nothing was in flight, or the
-    //     request never reached it, the flag is cleared and the operator is
-    //     told — no false "stopped" while the turn keeps running. If the
-    //     server is genuinely still running, the next non-terminal stream
-    //     status re-enables the thinking state on its own.
-    //
-    // Idempotent: a stop already in flight is never re-issued, and a Stop with
-    // no active turn is a no-op. The subscription is deliberately kept open:
-    // it delivers the CANCELLED/IDLE confirmation and the partial-text echo.
+    // A thin shell over `stop::begin_stop` / `stop::finish_stop`, which hold
+    // every decision and are unit-tested there:
+    // (1) The press hands local control back immediately (input re-enabled,
+    //     status cleared; partial streamed text stays in `messages`) and flags
+    //     the transcript "Stopped" optimistically. Ignored while a stop is
+    //     pending (idempotent) or when no turn is in flight.
+    // (2) `stop_agent` calls Matrix's `stopAgentStream` (matrix#4684), bounded
+    //     by a per-call timeout in core so a hung request always settles.
+    // (3) The result is applied only to the same conversation and turn (turn
+    //     counter). Accepted keeps "Stopped" (the stream's CANCELLED is the
+    //     real confirmation); nothing-in-flight clears it; a failed or rejected
+    //     stop clears it AND gives the turn back so the Stop button returns.
+    //     `stop_pending` is cleared on every path, and the span always finishes.
+    // The subscription stays open: it delivers CANCELLED/IDLE and the
+    // partial-text echo.
+    let stop_signals = StopSignals {
+        stop_pending,
+        agent_thinking,
+        agent_status_text,
+        turn_stopped,
+        chat_notice,
+        conversation_id,
+        turn_seq,
+    };
     let on_stop = EventHandler::new({
         let make_client = make_client.clone();
         move |_: ()| {
-            // Idempotency: one stop in flight at a time.
-            if stop_pending() {
-                return;
-            }
-            let Some(cid) = conversation_id.peek().clone() else {
-                return;
-            };
+            let mut state = stop_signals;
             let Some(agent) = selected_agent.peek().clone() else {
                 return;
             };
-            // No turn in flight locally: nothing to stop (the button is only
-            // rendered while `agent_thinking`, this guards programmatic calls).
-            if !agent_thinking() {
+            let Some(ticket) = stop::begin_stop(&mut state, true) else {
                 return;
-            }
-
-            stop_pending.set(true);
-
-            // (1) Return local control immediately.
-            agent_thinking.set(false);
-            agent_status_text.set(String::new());
-            // Optimistically flag the transcript as interrupted. The stream's
-            // CANCELLED confirms it; a server "nothing in flight" / delivery
-            // failure clears it below.
-            turn_stopped.set(true);
-
+            };
             let client = make_client();
             spawn(async move {
                 let span = pentest_core::telemetry::start_ui_span("stop_agent");
-                let outcome = client.stop_agent(&cid, &agent.id).await;
-                // Only stamp the outcome if the operator is still in this
-                // conversation AND no newer turn has started since — a Stop
-                // response racing a new message would otherwise mark the wrong
-                // turn's state (or the new turn's "Stopped" flag) with stale
-                // results.
-                let still_here =
-                    conversation_id.peek().as_deref() == Some(cid.as_str()) && !agent_thinking();
-                if still_here {
-                    // The optimistic "Stopped" flag survives only a confirmed
-                    // halt (see keep_stopped_flag) — never a false "stopped".
-                    turn_stopped.set(keep_stopped_flag(&outcome));
-                    match outcome {
-                        Ok(true) => {
-                            // Confirmed halt: keep the optimistic flag; the
-                            // stream's CANCELLED -> IDLE lands the transcript
-                            // marker. Tell the operator the server agreed.
-                            span.finish("confirmed");
-                            chat_notice.set(Some(ChatNotice {
-                                kind: ChatNoticeKind::Success,
-                                title: "Turn stopped".to_string(),
-                                detail: "Strike48 confirmed the agent turn was halted.".to_string(),
-                                studio_url: None,
-                            }));
-                        }
-                        Ok(false) => {
-                            // The server says no turn was running (it ended in
-                            // the gap, or the stop raced the turn's start).
-                            // Do not show a false "Stopped".
-                            span.finish("nothing_in_flight");
-                            chat_notice.set(Some(ChatNotice {
-                                kind: ChatNoticeKind::Info,
-                                title: "Nothing to stop".to_string(),
-                                detail: "No agent turn was in flight.".to_string(),
-                                studio_url: None,
-                            }));
-                        }
-                        Err(e) => {
-                            // The stop never reached a server that could answer
-                            // — the server-side state is unknown. Be explicit
-                            // that the turn may still be running.
-                            span.finish("error");
-                            chat_notice.set(Some(ChatNotice {
-                                kind: ChatNoticeKind::UpstreamError,
-                                title: "Stop request failed".to_string(),
-                                detail: format!(
-                                    "The stop request did not reach Strike48 — the turn may \
-                                     still be running server-side. ({e})"
-                                ),
-                                studio_url: None,
-                            }));
-                        }
-                    }
-                }
-                stop_pending.set(false);
+                let outcome = client.stop_agent(&ticket.conversation_id, &agent.id).await;
+                let mut state = state;
+                span.finish(stop::finish_stop(&mut state, &ticket, &outcome));
             });
         }
     });
@@ -1436,6 +1415,7 @@ pub fn ChatPanel(props: ChatPanelProps) -> Element {
                 agent_thinking.set(false);
                 agent_status_text.set(String::new());
                 turn_stopped.set(false);
+                turn_seq.with_mut(|n| *n = n.wrapping_add(1));
                 show_history.set(false);
                 // Switch the active id; the subscription resource seeds history
                 // and streams. Clear stale messages first so the previous
@@ -1469,6 +1449,7 @@ pub fn ChatPanel(props: ChatPanelProps) -> Element {
             agent_thinking.set(false);
             agent_status_text.set(String::new());
             turn_stopped.set(false);
+            turn_seq.with_mut(|n| *n = n.wrapping_add(1));
             chat_notice.set(None);
 
             // Focus the chat input so user can start typing immediately
@@ -1627,6 +1608,7 @@ pub fn ChatPanel(props: ChatPanelProps) -> Element {
             agent_thinking.set(false);
             agent_status_text.set(String::new());
             turn_stopped.set(false);
+            turn_seq.with_mut(|n| *n = n.wrapping_add(1));
 
             let seed = match pentest_core::orchestrator::build_validator_seed_message(&manifest) {
                 Ok(s) => s,
@@ -1790,6 +1772,7 @@ pub fn ChatPanel(props: ChatPanelProps) -> Element {
             agent_thinking.set(false);
             agent_status_text.set(String::new());
             turn_stopped.set(false);
+            turn_seq.with_mut(|n| *n = n.wrapping_add(1));
 
             let seed = pentest_core::orchestrator::build_report_agent_seed_message(&manifest);
             let client = make_client();
@@ -1852,6 +1835,7 @@ pub fn ChatPanel(props: ChatPanelProps) -> Element {
             agent_thinking.set(false);
             agent_status_text.set(String::new());
             turn_stopped.set(false);
+            turn_seq.with_mut(|n| *n = n.wrapping_add(1));
             // Switch the active id; the subscription resource seeds history and
             // streams. Clear stale messages so the previous conversation doesn't
             // flash while the seed fetch runs.
@@ -2187,27 +2171,8 @@ pub fn ChatPanel(props: ChatPanelProps) -> Element {
 
 #[cfg(test)]
 mod turn_stopped_tests {
-    use super::{keep_stopped_flag, status_label, turn_stopped_after};
+    use super::{status_label, turn_stopped_after};
     use pentest_core::matrix::{apply_event, AgentStatus, ConversationStreamEvent};
-
-    #[test]
-    fn stop_with_confirmed_halt_keeps_the_stopped_flag() {
-        let confirmed: Result<bool, pentest_core::error::Error> = Ok(true);
-        assert!(keep_stopped_flag(&confirmed));
-    }
-
-    #[test]
-    fn stop_with_nothing_in_flight_clears_the_flag() {
-        let nothing: Result<bool, pentest_core::error::Error> = Ok(false);
-        assert!(!keep_stopped_flag(&nothing));
-    }
-
-    #[test]
-    fn stop_with_undelivered_request_clears_the_flag() {
-        let failed: Result<bool, pentest_core::error::Error> =
-            Err(pentest_core::error::Error::Matrix("unreachable".into()));
-        assert!(!keep_stopped_flag(&failed));
-    }
 
     /// Fold a status sequence the way `apply_outcome` does.
     fn fold(start: bool, seq: &[AgentStatus]) -> bool {

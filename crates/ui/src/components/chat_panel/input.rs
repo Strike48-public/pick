@@ -44,6 +44,25 @@ pub struct ChatInputProps {
     pub on_stop: EventHandler<()>,
 }
 
+/// The Stop control shown beside the (disabled) Send button while a turn is in
+/// flight. Shared by both `ChatInput` variants. `onclick` is `MouseData`, which
+/// converts fine on every transport (only form data hits the liveview
+/// `convert_form_data` abort), and the JS send bridge only reacts to
+/// `.chat-send-btn`, so a Stop click never reaches it.
+#[component]
+fn StopButton(on_stop: EventHandler<()>) -> Element {
+    rsx! {
+        button {
+            class: "chat-stop-btn",
+            r#type: "button",
+            title: "Stop the agent turn",
+            aria_label: "Stop the agent turn",
+            onclick: move |_| on_stop.call(()),
+            "Stop"
+        }
+    }
+}
+
 /// Auto-resizing textarea + Send button — JS-bridge variant (macOS / Linux).
 ///
 /// A long-lived `document::eval` installs delegated `input`, `keydown`, and
@@ -115,14 +134,7 @@ pub fn ChatInput(props: ChatInputProps) -> Element {
             // expects an in-flight control. Clicks on it never reach the JS
             // send bridge (which only reacts to `.chat-send-btn`).
             if agent_thinking() {
-                button {
-                    class: "chat-stop-btn",
-                    r#type: "button",
-                    title: "Stop the agent turn",
-                    aria_label: "Stop the agent turn",
-                    onclick: move |_| on_stop.call(()),
-                    "Stop"
-                }
+                StopButton { on_stop }
             }
             button {
                 class: "chat-send-btn",
@@ -244,14 +256,7 @@ pub fn ChatInput(props: ChatInputProps) -> Element {
             // Stop control while a turn is in flight (same rationale as the
             // JS-bridge variant above).
             if agent_thinking() {
-                button {
-                    class: "chat-stop-btn",
-                    r#type: "button",
-                    title: "Stop the agent turn",
-                    aria_label: "Stop the agent turn",
-                    onclick: move |_| on_stop.call(()),
-                    "Stop"
-                }
+                StopButton { on_stop }
             }
             button {
                 class: "chat-send-btn",
@@ -261,5 +266,28 @@ pub fn ChatInput(props: ChatInputProps) -> Element {
                 "Send"
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stop_button_renders_a_labelled_non_submit_button() {
+        fn host() -> Element {
+            rsx! { StopButton { on_stop: move |_| {} } }
+        }
+        use dioxus::dioxus_core::NoOpMutations;
+        let mut dom = VirtualDom::new(host);
+        dom.rebuild(&mut NoOpMutations);
+        let html = dioxus_ssr::render(&dom);
+        assert!(html.contains("class=\"chat-stop-btn\""), "{html}");
+        assert!(html.contains("type=\"button\""), "{html}");
+        assert!(
+            html.contains("aria-label=\"Stop the agent turn\""),
+            "{html}"
+        );
+        assert!(html.contains(">Stop<"), "{html}");
     }
 }
