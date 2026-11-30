@@ -186,7 +186,7 @@ async fn apply_outcome(
     turn_stopped: &mut Signal<bool>,
     error_msg: &mut Signal<Option<String>>,
     chat_notice: &mut Signal<Option<ChatNotice>>,
-    pending_validator_apply: &mut Signal<Option<usize>>,
+    pending_validator_apply: &mut Signal<Option<PendingValidatorApply>>,
     messages: &mut Signal<Vec<ChatMessage>>,
     conversation_id: &str,
 ) {
@@ -223,8 +223,8 @@ async fn apply_outcome(
 
         // Validator round-trip: the turn is done, so parse its reply and apply
         // the verdicts to the evidence graph (previously done after polling).
-        let pending = *pending_validator_apply.peek();
-        if let Some(pending_count) = pending {
+        let pending = pending_validator_apply.peek().clone();
+        if let Some(pending) = pending {
             pending_validator_apply.set(None);
             // The terminal AgentStatusEvent can arrive BEFORE the final
             // Message event carrying the Validator's verdict reply. Fetch the
@@ -234,7 +234,7 @@ async fn apply_outcome(
                 merge_server_messages(messages, state.messages);
             }
             let mut em = *error_msg;
-            apply_validator_reply(&messages.peek(), pending_count, &mut em);
+            apply_validator_reply(&messages.peek(), &pending, &mut em);
         }
     } else {
         agent_thinking.set(true);
@@ -242,8 +242,18 @@ async fn apply_outcome(
     }
 }
 
+/// A Validator round-trip in flight: how many nodes were sent, and the
+/// engagement they came from. The scope is captured when the manifest is
+/// built, because another engagement's scan may start before the reply lands
+/// (pick#513).
+#[derive(Clone, Debug, PartialEq)]
+struct PendingValidatorApply {
+    pending_count: usize,
+    scope: pentest_core::evidence::EvidenceScope,
+}
+
 /// Parse the Validator Agent's latest reply and apply its verdicts to the
-/// evidence graph.
+/// evidence graph of the engagement that was validated.
 ///
 /// Called after the validation conversation finishes polling. Finds the newest
 /// non-USER message, extracts the fenced verdict JSON, and hands it to
@@ -261,9 +271,10 @@ async fn apply_outcome(
 /// `apply_validator_verdicts` tests in `crate::session`.
 fn apply_validator_reply(
     messages: &[ChatMessage],
-    pending_count: usize,
+    pending: &PendingValidatorApply,
     error_msg: &mut Signal<Option<String>>,
 ) {
+    let pending_count = pending.pending_count;
     let Some(reply) = messages
         .iter()
         .rev()
@@ -289,7 +300,7 @@ fn apply_validator_reply(
         }
     };
 
-    let report = crate::session::apply_validator_verdicts(&verdicts);
+    let report = crate::session::apply_validator_verdicts(&pending.scope, &verdicts);
 
     // Surface unmatched verdict IDs - these indicate the Validator hallucinated
     // or mistyped node IDs that don't exist in the evidence graph.
@@ -430,11 +441,12 @@ pub fn ChatPanel(props: ChatPanelProps) -> Element {
     // show a "Reconnecting..." chip / "Retry" button. `retry_tick` is bumped by
     // the Retry button to force the subscription effect to respawn. When the
     // active conversation is a Validator round-trip, `pending_validator_apply`
-    // holds the pending-node count so the terminal-status handler knows to parse
-    // and apply the Validator's verdicts (previously done right after polling).
+    // holds the pending-node count and engagement so the terminal-status handler
+    // knows to parse and apply the Validator's verdicts (previously done right
+    // after polling).
     let connection_state = use_signal(|| ConnectionState::Connecting);
     let mut retry_tick = use_signal(|| 0u32);
-    let mut pending_validator_apply = use_signal(|| None::<usize>);
+    let mut pending_validator_apply = use_signal(|| None::<PendingValidatorApply>);
 
     // Per-agent conversation tracking
     let mut agent_conversations: Signal<HashMap<String, String>> = use_signal(HashMap::new);
@@ -593,7 +605,10 @@ pub fn ChatPanel(props: ChatPanelProps) -> Element {
         });
     }
 
-    // Debug: log credential state to both tracing and the Logs sidebar
+    // Debug: log credential state to the Logs page (emit also traces it).
+    // Only when it changes: this runs during render, and an emit wakes every
+    // Logs signal, which re-renders the parents and this panel again.
+    let last_credential_log = use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(String::new())));
     if props.visible && !agents_loaded() {
         let log_msg = format!(
             "[chat] waiting for credentials: api_url={} token_len={} session_token_len={} fetch_started={}",
@@ -602,8 +617,10 @@ pub fn ChatPanel(props: ChatPanelProps) -> Element {
             crate::session::get_auth_token().len(),
             fetch_started(),
         );
-        tracing::info!("{}", log_msg);
-        crate::liveview_server::push_terminal_line(TerminalLine::info(log_msg));
+        if *last_credential_log.borrow() != log_msg {
+            *last_credential_log.borrow_mut() = log_msg.clone();
+            pentest_core::ui_log::emit(TerminalLine::info(log_msg));
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -629,7 +646,7 @@ pub fn ChatPanel(props: ChatPanelProps) -> Element {
             let mut token_tick = token_tick;
             browser_auth_attempted.set(true);
             let api_url_clone = api_url.clone();
-            crate::liveview_server::push_terminal_line(TerminalLine::info(
+            pentest_core::ui_log::emit(TerminalLine::info(
                 "[chat] No auth token — opening browser for authentication...",
             ));
             spawn(async move {
@@ -650,13 +667,12 @@ pub fn ChatPanel(props: ChatPanelProps) -> Element {
                         // Bump the tick so the render re-reads the session store
                         // (RwLock, not a signal) and drops the awaiting state.
                         token_tick += 1;
-                        crate::liveview_server::push_terminal_line(TerminalLine::success(
+                        pentest_core::ui_log::emit(TerminalLine::success(
                             "[chat] Authentication successful — chat ready",
                         ));
                     }
                     Err(e) => {
-                        tracing::warn!("[chat] Browser auth failed: {}", e);
-                        crate::liveview_server::push_terminal_line(TerminalLine::error(format!(
+                        pentest_core::ui_log::emit(TerminalLine::error(format!(
                             "[chat] Authentication failed: {}",
                             e
                         )));
@@ -707,14 +723,14 @@ pub fn ChatPanel(props: ChatPanelProps) -> Element {
         let log_url = api_url.clone();
         // Captured for the auth-error recovery path below (Signals are Copy).
         let mut auth_fail_count = auth_fail_count;
-        crate::liveview_server::push_terminal_line(TerminalLine::info(format!(
+        pentest_core::ui_log::emit(TerminalLine::info(format!(
             "[chat] fetching agents from {}",
             api_url
         )));
         spawn(async move {
             match client.list_agents().await {
                 Ok(mut list) => {
-                    crate::liveview_server::push_terminal_line(TerminalLine::success(format!(
+                    pentest_core::ui_log::emit(TerminalLine::success(format!(
                         "[chat] loaded {} agents from {}",
                         list.len(),
                         log_url
@@ -888,10 +904,11 @@ pub fn ChatPanel(props: ChatPanelProps) -> Element {
                                 // an agent to begin" empty state (which implies an
                                 // action that doesn't exist — the connector owns its
                                 // one agent). This is the state a registration/setup
-                                // failure lands in.
-                                error_msg.set(Some(format!(
-                                    "Couldn't set up the assistant: {e}. This usually means the connector didn't finish registering — try again, or check the server connection."
-                                )));
+                                // failure lands in. The hint names the likely
+                                // cause instead of always blaming registration
+                                // (pick#393).
+                                error_msg
+                                    .set(Some(assistant_setup_failure_message(&e.to_string())));
                             }
                         }
                     }
@@ -899,14 +916,10 @@ pub fn ChatPanel(props: ChatPanelProps) -> Element {
                 Err(e) => {
                     let err_str = e.to_string();
                     let session_tok = crate::session::get_auth_token();
-                    tracing::error!(
-                        "ChatPanel: failed to fetch agents: {} (token_len={})",
+                    pentest_core::ui_log::emit(TerminalLine::error(format!(
+                        "[chat] failed to fetch agents: {} (token_len={})",
                         err_str,
                         session_tok.len(),
-                    );
-                    crate::liveview_server::push_terminal_line(TerminalLine::error(format!(
-                        "[chat] failed to fetch agents: {}",
-                        err_str
                     )));
 
                     let is_auth_err = err_str.contains("authenticated")
@@ -1557,7 +1570,8 @@ pub fn ChatPanel(props: ChatPanelProps) -> Element {
     let on_validate_findings = EventHandler::new({
         let make_client = make_client.clone();
         move |_: ()| {
-            let snapshot = crate::session::evidence_snapshot();
+            let scope = crate::session::active_evidence_scope();
+            let snapshot = crate::session::evidence_snapshot_for(&scope);
             let engagement = pentest_core::orchestrator::EngagementInfo::new(
                 crate::session::get_connector_name(),
                 chrono::Utc::now(),
@@ -1629,7 +1643,10 @@ pub fn ChatPanel(props: ChatPanelProps) -> Element {
             // Arm the terminal-status handler to parse + apply the Validator's
             // verdicts once its turn finishes over the subscription (this used
             // to run right after the poll loop returned).
-            pending_validator_apply.set(Some(pending_count));
+            pending_validator_apply.set(Some(PendingValidatorApply {
+                pending_count,
+                scope,
+            }));
 
             spawn(async move {
                 let conv_title = format!("Validation for {}", manifest.engagement.target);
@@ -2079,6 +2096,7 @@ pub fn ChatPanel(props: ChatPanelProps) -> Element {
             // Messages area
             MessageList {
                 messages: messages,
+                conversation_id: conversation_id,
                 expanded_tools: expanded_tools,
                 user_scrolled_up: user_scrolled_up,
                 agent_thinking: agent_thinking,
