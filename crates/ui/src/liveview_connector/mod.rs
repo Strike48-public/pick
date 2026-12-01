@@ -1074,6 +1074,7 @@ impl LiveViewConnector {
             budget: pentest_core::budget::SessionBudget::default_for(self.config.aggression_level),
             call_slots: pick_connector::CallSlots::from_env(),
             sandbox_probe: pentest_platform::workspace_confining_sandbox,
+            isolation: pick_connector::IsolationAdvert::default(),
         });
 
         // Create the ConnectorRunner — it manages connection lifecycle, auth,
@@ -1083,6 +1084,15 @@ impl LiveViewConnector {
         // Give the PickConnector a reference to the runner so execute_with_context
         // can call invoke_capability for artifact uploads.
         *pick_connector.runner.write().await = Some(runner.clone());
+
+        // Registration metadata is read when the SDK registers, so without this
+        // a sandbox turned off later would leave the Pick claiming engagement
+        // isolation. The watcher re-registers whenever the sandbox state moves
+        // away from what was advertised.
+        pick_connector::PickConnector::spawn_isolation_watcher(
+            pick_connector.clone(),
+            self.shutdown.clone(),
+        );
 
         // Get shutdown handle so we can stop the runner from our shutdown method
         let shutdown_handle = runner.shutdown_handle();

@@ -67,6 +67,39 @@ pub(crate) struct PickConnector {
     /// Reports the sandbox backend confining tool commands, if any. A field so
     /// tests can fix it; production uses `pentest_platform::workspace_confining_sandbox`.
     pub sandbox_probe: fn() -> Option<String>,
+    /// What the last registration said about isolation, and the wake-up for
+    /// the watcher that re-registers when the sandbox state moves away from it.
+    pub isolation: IsolationAdvert,
+}
+
+/// What the last registration advertised about engagement isolation.
+/// `metadata()` writes it each time the SDK builds a registration, so it always
+/// matches what Matrix was last told.
+#[derive(Default)]
+pub(crate) struct IsolationAdvert {
+    advertised: std::sync::atomic::AtomicBool,
+    /// Woken when a tool call finds the advertised state stale, so the watcher
+    /// re-registers at once instead of at its next tick.
+    stale: tokio::sync::Notify,
+}
+
+/// How often the watcher compares the sandbox state with what was advertised.
+/// The probe is two atomic loads, so this is cheap; it bounds how long the
+/// sandbox can come up before Pick advertises isolation again. Losing
+/// isolation does not wait for it: tool calls check on every call.
+pub(crate) const ISOLATION_RECHECK_INTERVAL: std::time::Duration =
+    std::time::Duration::from_secs(5);
+
+/// Outcome of one [`PickConnector::refresh_isolation_with`] pass.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum IsolationRefresh {
+    /// The advertised state matches the sandbox; nothing was sent.
+    Current,
+    /// The state moved and a registration with fresh metadata was sent.
+    Reregistered,
+    /// The state moved but nothing could be sent (no stream or no JWT yet, or
+    /// the send failed); the next registration carries the fresh state.
+    Deferred,
 }
 
 /// Registration metadata key: this Pick keeps evidence per engagement, so
@@ -145,6 +178,95 @@ impl PickConnector {
             return Some("tool commands are not confined to their workspace by a sandbox");
         }
         None
+    }
+
+    /// Why this Pick must stop claiming isolation it advertised, or `None`.
+    /// `Some` only when the last registration advertised isolation and a
+    /// blocker has appeared since (the sandbox was turned off or became
+    /// unavailable), so Matrix may still treat this Pick as Shared.
+    fn isolation_lost(&self) -> Option<&'static str> {
+        if !self
+            .isolation
+            .advertised
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return None;
+        }
+        self.isolation_blocker()
+    }
+
+    /// Whether the sandbox state no longer matches what was advertised, in
+    /// either direction.
+    fn isolation_stale(&self) -> bool {
+        self.isolation
+            .advertised
+            .load(std::sync::atomic::Ordering::SeqCst)
+            != self.isolation_blocker().is_none()
+    }
+
+    /// Re-register when the advertised isolation is stale, so Matrix sees the
+    /// current state: a Pick whose sandbox was turned off stops claiming
+    /// isolation (and Matrix treats it as Exclusive for new work), and one
+    /// whose sandbox came up starts claiming it. `reregister` sends the
+    /// registration; it is a parameter so tests can stand in for the runner.
+    pub(crate) async fn refresh_isolation_with<F, Fut>(&self, reregister: F) -> IsolationRefresh
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<bool, String>>,
+    {
+        if !self.isolation_stale() {
+            return IsolationRefresh::Current;
+        }
+        let reason = self.isolation_blocker();
+        tracing::info!(
+            isolated = reason.is_none(),
+            reason = reason.unwrap_or(""),
+            "sandbox state changed since registration; re-registering engagement isolation"
+        );
+        match reregister().await {
+            Ok(true) => IsolationRefresh::Reregistered,
+            Ok(false) => IsolationRefresh::Deferred,
+            Err(e) => {
+                tracing::warn!(
+                    error = e.as_str(),
+                    "re-registration failed; the SDK reconnects and registers again"
+                );
+                IsolationRefresh::Deferred
+            }
+        }
+    }
+
+    /// [`Self::refresh_isolation_with`] against the live runner.
+    pub(crate) async fn refresh_isolation(&self) -> IsolationRefresh {
+        let runner = self.runner.read().await.clone();
+        self.refresh_isolation_with(|| async move {
+            match runner {
+                Some(runner) => runner.reregister().await.map_err(|e| e.to_string()),
+                None => Ok(false),
+            }
+        })
+        .await
+    }
+
+    /// Keep the advertised isolation in step with the sandbox until
+    /// `shutdown` is set: check every [`ISOLATION_RECHECK_INTERVAL`], or at
+    /// once when a tool call finds it stale.
+    pub(crate) fn spawn_isolation_watcher(
+        connector: Arc<Self>,
+        shutdown: Arc<std::sync::atomic::AtomicBool>,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            while !shutdown.load(std::sync::atomic::Ordering::SeqCst) {
+                tokio::select! {
+                    _ = tokio::time::sleep(ISOLATION_RECHECK_INTERVAL) => {}
+                    _ = connector.isolation.stale.notified() => {}
+                }
+                if shutdown.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
+                connector.refresh_isolation().await;
+            }
+        })
     }
 
     /// Proxy an app request to the local LiveView server over IPC.
@@ -245,7 +367,14 @@ impl BaseConnector for PickConnector {
         let mut metadata = HashMap::new();
         metadata.insert("app_manifest".to_string(), manifest_json);
         metadata.insert("timeout_ms".to_string(), "300000".to_string());
-        match self.isolation_blocker() {
+        // Recorded with the value, so the watcher and the tool-call guard know
+        // what Matrix was last told (the SDK calls this to build every
+        // registration, including a re-registration).
+        let blocker = self.isolation_blocker();
+        self.isolation
+            .advertised
+            .store(blocker.is_none(), std::sync::atomic::Ordering::SeqCst);
+        match blocker {
             None => {
                 metadata.insert(
                     ENGAGEMENT_ISOLATION_METADATA_KEY.to_string(),
@@ -381,6 +510,30 @@ impl BaseConnector for PickConnector {
                         .get("parameters")
                         .cloned()
                         .unwrap_or(request.clone());
+
+                    // --- Isolation advertised but lost since registration ---
+                    // Matrix may still run several engagements here (Shared)
+                    // until the re-registration lands, and with the sandbox off
+                    // a command can read another engagement's files. Refuse
+                    // with the busy code so Matrix requeues the call instead of
+                    // failing it, and wake the watcher to re-register now;
+                    // once Matrix has the new registration the call goes
+                    // through as Exclusive work.
+                    if let Some(reason) = self.isolation_lost() {
+                        self.isolation.stale.notify_one();
+                        tracing::warn!(
+                            tool = tool_name.as_str(),
+                            reason,
+                            "isolation was advertised but is no longer in place; refusing call until re-registered"
+                        );
+                        return Ok(serde_json::json!({
+                            "success": false,
+                            "error_code": BUSY_ERROR_CODE,
+                            "error": format!(
+                                "Pick stopped isolating engagements ({reason}) and is re-registering without the isolation capability; retry shortly"
+                            )
+                        }));
+                    }
 
                     // --- Pick's own concurrency limit (pick#513) ---
                     // Checked first so a refused call starts nothing and spends no
@@ -951,6 +1104,7 @@ mod tests {
             budget: pentest_core::budget::SessionBudget::default(),
             call_slots: CallSlots::new(DEFAULT_MAX_CONCURRENT_TOOLS),
             sandbox_probe: confined_by_bwrap,
+            isolation: IsolationAdvert::default(),
         }
     }
 
@@ -1526,6 +1680,166 @@ mod tests {
         );
     }
 
+    /// A sandbox probe a test can switch, one static per test so parallel
+    /// tests do not share it.
+    macro_rules! switchable_probe {
+        ($flag:ident, $probe:ident) => {
+            static $flag: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+            fn $probe() -> Option<String> {
+                $flag
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    .then(|| "bwrap".to_string())
+            }
+        };
+    }
+
+    /// Counts stand-in re-registrations; each one rebuilds the registration
+    /// metadata the way the SDK does.
+    async fn refresh_counting(
+        connector: &PickConnector,
+        sent: &std::sync::atomic::AtomicUsize,
+    ) -> IsolationRefresh {
+        connector
+            .refresh_isolation_with(|| async {
+                sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                connector.metadata();
+                Ok(true)
+            })
+            .await
+    }
+
+    async fn call_echo(connector: &PickConnector) -> Value {
+        let ctx: HashMap<String, String> = HashMap::new();
+        connector
+            .execute_with_context(
+                json!({ "tool": "no_such_tool", "parameters": {} }),
+                None,
+                &ctx,
+            )
+            .await
+            .expect("a refusal or tool error is a payload, not a transport error")
+    }
+
+    /// Handoff gap: "the isolation flag is read once at registration; turning
+    /// the sandbox off afterwards leaves the Pick still claiming isolation."
+    /// After the sandbox goes off, tool calls are refused as busy (Matrix
+    /// requeues them) until a re-registration withdraws the capability, and
+    /// the re-registration carries no isolation flag. Removing the
+    /// `isolation_lost` guard, or the `advertised` store in `metadata()`,
+    /// turns this red.
+    #[tokio::test]
+    async fn isolation_is_withdrawn_when_the_sandbox_turns_off_after_registration() {
+        switchable_probe!(SANDBOX_OFF_LATER, sandbox_off_later);
+        // Calls that reach the tool path touch the global evidence graph.
+        let _evidence_guard = crate::session::evidence_test_lock();
+        let mut connector = test_connector();
+        connector.sandbox_probe = sandbox_off_later;
+        let sent = std::sync::atomic::AtomicUsize::new(0);
+
+        let registered = connector.metadata();
+        assert!(registered.contains_key(ENGAGEMENT_ISOLATION_METADATA_KEY));
+        assert_eq!(
+            refresh_counting(&connector, &sent).await,
+            IsolationRefresh::Current
+        );
+        assert_ne!(
+            call_echo(&connector).await["error_code"],
+            json!(BUSY_ERROR_CODE)
+        );
+
+        SANDBOX_OFF_LATER.store(false, std::sync::atomic::Ordering::SeqCst);
+        let refused = call_echo(&connector).await;
+        assert_eq!(refused["success"], json!(false), "{refused}");
+        assert_eq!(refused["error_code"], json!(BUSY_ERROR_CODE), "{refused}");
+
+        assert_eq!(
+            refresh_counting(&connector, &sent).await,
+            IsolationRefresh::Reregistered
+        );
+        assert_eq!(sent.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(
+            !connector
+                .metadata()
+                .contains_key(ENGAGEMENT_ISOLATION_METADATA_KEY),
+            "the re-registration must not claim isolation"
+        );
+        // Matrix now has the withdrawal, so calls run again (as Exclusive work).
+        assert_ne!(
+            call_echo(&connector).await["error_code"],
+            json!(BUSY_ERROR_CODE)
+        );
+        assert_eq!(
+            refresh_counting(&connector, &sent).await,
+            IsolationRefresh::Current
+        );
+        assert_eq!(sent.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// The other direction: a Pick that registered without a sandbox (or
+    /// before the sandbox manager came up) advertises isolation once it is
+    /// in place, and calls are never refused on the way.
+    #[tokio::test]
+    async fn isolation_is_advertised_when_the_sandbox_turns_on_after_registration() {
+        switchable_probe!(SANDBOX_ON_LATER, sandbox_on_later);
+        // Calls that reach the tool path touch the global evidence graph.
+        let _evidence_guard = crate::session::evidence_test_lock();
+        SANDBOX_ON_LATER.store(false, std::sync::atomic::Ordering::SeqCst);
+        let mut connector = test_connector();
+        connector.sandbox_probe = sandbox_on_later;
+        let sent = std::sync::atomic::AtomicUsize::new(0);
+
+        assert!(!connector
+            .metadata()
+            .contains_key(ENGAGEMENT_ISOLATION_METADATA_KEY));
+        assert_eq!(
+            refresh_counting(&connector, &sent).await,
+            IsolationRefresh::Current
+        );
+
+        SANDBOX_ON_LATER.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_ne!(
+            call_echo(&connector).await["error_code"],
+            json!(BUSY_ERROR_CODE),
+            "gaining isolation never refuses work"
+        );
+        assert_eq!(
+            refresh_counting(&connector, &sent).await,
+            IsolationRefresh::Reregistered
+        );
+        assert_eq!(
+            connector
+                .metadata()
+                .get(ENGAGEMENT_ISOLATION_METADATA_KEY)
+                .map(String::as_str),
+            Some(ENGAGEMENT_ISOLATION_VERSION)
+        );
+        assert_eq!(
+            refresh_counting(&connector, &sent).await,
+            IsolationRefresh::Current
+        );
+    }
+
+    /// No stream or no JWT yet: nothing is sent and the advertised state stays
+    /// stale, so the guard keeps refusing until a registration goes out.
+    #[tokio::test]
+    async fn isolation_refresh_defers_without_a_runner() {
+        switchable_probe!(SANDBOX_NO_RUNNER, sandbox_no_runner);
+        // Calls that reach the tool path touch the global evidence graph.
+        let _evidence_guard = crate::session::evidence_test_lock();
+        let mut connector = test_connector();
+        connector.sandbox_probe = sandbox_no_runner;
+        connector.metadata();
+        SANDBOX_NO_RUNNER.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            connector.refresh_isolation().await,
+            IsolationRefresh::Deferred
+        );
+        assert_eq!(
+            call_echo(&connector).await["error_code"],
+            json!(BUSY_ERROR_CODE)
+        );
+    }
+
     #[test]
     fn call_limit_override_can_only_lower_the_default() {
         assert_eq!(CallSlots::resolve_limit(None), DEFAULT_MAX_CONCURRENT_TOOLS);
@@ -1675,6 +1989,7 @@ mod tests {
             budget: pentest_core::budget::SessionBudget::default(),
             call_slots: CallSlots::new(DEFAULT_MAX_CONCURRENT_TOOLS),
             sandbox_probe: confined_by_bwrap,
+            isolation: IsolationAdvert::default(),
         }
     }
 
