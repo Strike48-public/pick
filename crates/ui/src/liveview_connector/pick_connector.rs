@@ -86,6 +86,41 @@ const MAX_CONCURRENT_TOOLS_ENV: &str = "PICK_MAX_CONCURRENT_TOOLS";
 /// own most aggressive mode.
 const DEFAULT_MAX_CONCURRENT_TOOLS: usize = 16;
 
+/// SDK request permits kept free above Pick's tool limit. The SDK takes a
+/// permit for every request before handing it to Pick, including LiveView app
+/// proxy requests (page and asset loads, which a browser fans out several at a
+/// time per open tab) and the extra tool calls Pick refuses as `pick_busy`.
+/// None of those take a Pick call slot, so without room for them a burst of app
+/// traffic while every slot is busy would park the next tool call inside the
+/// SDK. 64 covers about ten open tabs loading at once.
+const SDK_APP_REQUEST_HEADROOM: usize = 64;
+
+/// Lowest SDK request limit Pick sets: the SDK default (1000) Pick ran with
+/// before it set the value itself, so setting it explicitly changes nothing in
+/// today's behaviour. The headroom term above is what keeps the invariant if
+/// the tool limit is ever raised past it.
+const SDK_MIN_CONCURRENT_REQUESTS: usize = 1000;
+
+/// The strike48-connector SDK's `max_concurrent_requests` for a Pick whose
+/// tool limit is `tool_limit` (strikekit-multi-pick task 5.9). It must stay
+/// above the tool limit: the SDK waits for a permit before Pick sees the call,
+/// so a smaller SDK limit would make calls wait inside the SDK, Pick would
+/// never answer `pick_busy`, and the wait would use up Matrix's tool timeout.
+pub(crate) fn sdk_max_concurrent_requests(tool_limit: usize) -> usize {
+    tool_limit
+        .saturating_add(SDK_APP_REQUEST_HEADROOM)
+        .max(SDK_MIN_CONCURRENT_REQUESTS)
+}
+
+/// Set the SDK request limit from Pick's effective tool limit. Called on the
+/// SDK config before the runner is built, which sizes its semaphore once.
+pub(crate) fn apply_sdk_request_limit(
+    sdk_config: &mut strike48_connector::ConnectorConfig,
+    call_slots: &CallSlots,
+) {
+    sdk_config.max_concurrent_requests = sdk_max_concurrent_requests(call_slots.limit());
+}
+
 /// A fixed pool of tool-call slots. A call takes one before anything starts
 /// and refuses at once when none is free; the slot returns when the call ends.
 #[derive(Clone)]
@@ -1538,6 +1573,64 @@ mod tests {
             CallSlots::resolve_limit(Some(DEFAULT_MAX_CONCURRENT_TOOLS + 10)),
             DEFAULT_MAX_CONCURRENT_TOOLS
         );
+    }
+
+    /// Asserts the task 5.9 invariant on an SDK config built the way
+    /// `connect_and_run` builds it.
+    fn assert_sdk_limit_above_tool_limit(call_slots: &CallSlots) {
+        let mut sdk_config = pentest_core::config::ConnectorConfig::default().to_sdk_config();
+        apply_sdk_request_limit(&mut sdk_config, call_slots);
+        let tool_limit = call_slots.limit();
+        assert!(
+            sdk_config.max_concurrent_requests > tool_limit,
+            "SDK request limit {} must exceed the tool limit {tool_limit}, or calls over \
+             the limit wait inside the SDK instead of getting pick_busy",
+            sdk_config.max_concurrent_requests
+        );
+        assert!(
+            sdk_config.max_concurrent_requests >= tool_limit + SDK_APP_REQUEST_HEADROOM,
+            "SDK request limit {} leaves less than {SDK_APP_REQUEST_HEADROOM} permits for \
+             app requests above the tool limit {tool_limit}",
+            sdk_config.max_concurrent_requests
+        );
+    }
+
+    /// Spec task 5.9 (decision Q19): the SDK request limit stays above Pick's
+    /// tool limit, with app-request headroom, for the default and for every
+    /// value `PICK_MAX_CONCURRENT_TOOLS` can resolve to.
+    #[test]
+    fn sdk_request_limit_stays_above_the_tool_limit() {
+        assert_sdk_limit_above_tool_limit(&CallSlots::new(CallSlots::resolve_limit(None)));
+        for requested in 0..=DEFAULT_MAX_CONCURRENT_TOOLS * 4 {
+            let limit = CallSlots::resolve_limit(Some(requested));
+            assert_sdk_limit_above_tool_limit(&CallSlots::new(limit));
+        }
+        // Holds even for a tool limit raised past the SDK floor.
+        assert_sdk_limit_above_tool_limit(&CallSlots::new(SDK_MIN_CONCURRENT_REQUESTS * 2));
+    }
+
+    /// The same invariant through the env path production uses, with
+    /// `PICK_MAX_CONCURRENT_TOOLS` set.
+    #[test]
+    fn sdk_request_limit_stays_above_the_env_tool_limit() {
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = std::env::var(MAX_CONCURRENT_TOOLS_ENV).ok();
+        for value in ["1", "4", "16", "500", "0", "not-a-number"] {
+            // SAFETY: only this test touches this variable, serialized by
+            // ENV_LOCK, and it is restored below.
+            unsafe { std::env::set_var(MAX_CONCURRENT_TOOLS_ENV, value) };
+            let call_slots = CallSlots::from_env();
+            assert!(call_slots.limit() <= DEFAULT_MAX_CONCURRENT_TOOLS);
+            assert_sdk_limit_above_tool_limit(&call_slots);
+        }
+        // SAFETY: as above.
+        unsafe {
+            match saved {
+                Some(v) => std::env::set_var(MAX_CONCURRENT_TOOLS_ENV, v),
+                None => std::env::remove_var(MAX_CONCURRENT_TOOLS_ENV),
+            }
+        }
     }
 
     /// Spec 6.3: a Pick at its limit refuses the next call with the busy code
