@@ -11,6 +11,7 @@ mod input;
 mod messages;
 mod next_steps;
 mod render;
+mod stop;
 
 use dioxus::prelude::*;
 use pentest_core::matrix::{
@@ -94,6 +95,51 @@ fn turn_stopped_after(was_stopped: bool, status: AgentStatus) -> bool {
         | AgentStatus::AwaitingConsent
         | AgentStatus::AwaitingClientTools
         | AgentStatus::Unknown => false,
+    }
+}
+
+/// The panel signals the Stop control reads and writes (see [`stop::StopState`]).
+#[derive(Clone, Copy)]
+struct StopSignals {
+    stop_pending: Signal<bool>,
+    agent_thinking: Signal<bool>,
+    agent_status_text: Signal<String>,
+    turn_stopped: Signal<bool>,
+    chat_notice: Signal<Option<ChatNotice>>,
+    conversation_id: Signal<Option<String>>,
+    turn_seq: Signal<u64>,
+}
+
+impl stop::StopState for StopSignals {
+    fn stop_pending(&self) -> bool {
+        *self.stop_pending.peek()
+    }
+    fn agent_thinking(&self) -> bool {
+        *self.agent_thinking.peek()
+    }
+    fn status_text(&self) -> String {
+        self.agent_status_text.peek().clone()
+    }
+    fn conversation_id(&self) -> Option<String> {
+        self.conversation_id.peek().clone()
+    }
+    fn turn(&self) -> u64 {
+        *self.turn_seq.peek()
+    }
+    fn set_stop_pending(&mut self, pending: bool) {
+        self.stop_pending.set(pending);
+    }
+    fn set_agent_thinking(&mut self, thinking: bool) {
+        self.agent_thinking.set(thinking);
+    }
+    fn set_status_text(&mut self, text: String) {
+        self.agent_status_text.set(text);
+    }
+    fn set_turn_stopped(&mut self, stopped: bool) {
+        self.turn_stopped.set(stopped);
+    }
+    fn set_notice(&mut self, notice: Option<ChatNotice>) {
+        self.chat_notice.set(notice);
     }
 }
 
@@ -202,8 +248,9 @@ async fn apply_outcome(
         // tracing layer ignores events), so capture the coarse failure as an
         // issue here. Only a stable kind + a short non-PII reason are passed
         // (never a host, argument, or scan output).
-        let (kind, detail) = notice.kind.telemetry();
-        pentest_core::telemetry::capture_agent_error(kind, detail);
+        if let Some((kind, detail)) = notice.kind.telemetry() {
+            pentest_core::telemetry::capture_agent_error(kind, detail);
+        }
         chat_notice.set(Some(notice));
     }
 
@@ -416,6 +463,13 @@ pub fn ChatPanel(props: ChatPanelProps) -> Element {
     // True when the last turn ended because the user stopped it (CANCELLED).
     // Kept across the IDLE that follows; cleared when a new turn starts.
     let mut turn_stopped = use_signal(|| false);
+    // A Stop request is in flight. Makes Stop idempotent: pressing it again
+    // while the server is still answering is a no-op.
+    let stop_pending = use_signal(|| false);
+    // Turn counter (see stop::StopState::turn): bumped on every send and every
+    // reset of the turn state, never by the stream. A Stop result is applied
+    // only if the counter is unchanged since the press.
+    let mut turn_seq = use_signal(|| 0u64);
     let mut error_msg = use_signal(|| None::<String>);
     // Subtle inline notice driven by the stream applier — distinct from
     // `error_msg` (which renders the loud red banner for call-failures). Used for
@@ -1159,6 +1213,7 @@ pub fn ChatPanel(props: ChatPanelProps) -> Element {
             agent_thinking.set(false);
             agent_status_text.set(String::new());
             turn_stopped.set(false);
+            turn_seq.with_mut(|n| *n = n.wrapping_add(1));
 
             if let Some(ref ag) = agent {
                 let stored_cid = agent_conversations.peek().get(&ag.id).cloned();
@@ -1217,6 +1272,7 @@ pub fn ChatPanel(props: ChatPanelProps) -> Element {
             chat_notice.set(None);
             // A new turn starts: drop the previous turn's "Stopped" state.
             turn_stopped.set(false);
+            turn_seq.with_mut(|n| *n = n.wrapping_add(1));
 
             spawn(async move {
                 // Telemetry (#278): time the user's "send" action as a ui.action
@@ -1287,6 +1343,52 @@ pub fn ChatPanel(props: ChatPanelProps) -> Element {
         }
     };
 
+    // Handler: stop an in-flight agent turn (pick#490).
+    //
+    // A thin shell over `stop::begin_stop` / `stop::finish_stop`, which hold
+    // every decision and are unit-tested there:
+    // (1) The press hands local control back immediately (input re-enabled,
+    //     status cleared; partial streamed text stays in `messages`) and flags
+    //     the transcript "Stopped" optimistically. Ignored while a stop is
+    //     pending (idempotent) or when no turn is in flight.
+    // (2) `stop_agent` calls Matrix's `stopAgentStream` (matrix#4684), bounded
+    //     by a per-call timeout in core so a hung request always settles.
+    // (3) The result is applied only to the same conversation and turn (turn
+    //     counter). Accepted keeps "Stopped" (the stream's CANCELLED is the
+    //     real confirmation); nothing-in-flight clears it; a failed or rejected
+    //     stop clears it AND gives the turn back so the Stop button returns.
+    //     `stop_pending` is cleared on every path, and the span always finishes.
+    // The subscription stays open: it delivers CANCELLED/IDLE and the
+    // partial-text echo.
+    let stop_signals = StopSignals {
+        stop_pending,
+        agent_thinking,
+        agent_status_text,
+        turn_stopped,
+        chat_notice,
+        conversation_id,
+        turn_seq,
+    };
+    let on_stop = EventHandler::new({
+        let make_client = make_client.clone();
+        move |_: ()| {
+            let mut state = stop_signals;
+            let Some(agent) = selected_agent.peek().clone() else {
+                return;
+            };
+            let Some(ticket) = stop::begin_stop(&mut state, true) else {
+                return;
+            };
+            let client = make_client();
+            spawn(async move {
+                let span = pentest_core::telemetry::start_ui_span("stop_agent");
+                let outcome = client.stop_agent(&ticket.conversation_id, &agent.id).await;
+                let mut state = state;
+                span.finish(stop::finish_stop(&mut state, &ticket, &outcome));
+            });
+        }
+    });
+
     // Consume messages from the send mailbox.
     // Wrapped in use_effect so it only fires when the mailbox signal changes,
     // avoiding an infinite re-render loop when selected_agent is None or is_sending.
@@ -1313,6 +1415,7 @@ pub fn ChatPanel(props: ChatPanelProps) -> Element {
                 agent_thinking.set(false);
                 agent_status_text.set(String::new());
                 turn_stopped.set(false);
+                turn_seq.with_mut(|n| *n = n.wrapping_add(1));
                 show_history.set(false);
                 // Switch the active id; the subscription resource seeds history
                 // and streams. Clear stale messages first so the previous
@@ -1346,6 +1449,7 @@ pub fn ChatPanel(props: ChatPanelProps) -> Element {
             agent_thinking.set(false);
             agent_status_text.set(String::new());
             turn_stopped.set(false);
+            turn_seq.with_mut(|n| *n = n.wrapping_add(1));
             chat_notice.set(None);
 
             // Focus the chat input so user can start typing immediately
@@ -1504,6 +1608,7 @@ pub fn ChatPanel(props: ChatPanelProps) -> Element {
             agent_thinking.set(false);
             agent_status_text.set(String::new());
             turn_stopped.set(false);
+            turn_seq.with_mut(|n| *n = n.wrapping_add(1));
 
             let seed = match pentest_core::orchestrator::build_validator_seed_message(&manifest) {
                 Ok(s) => s,
@@ -1667,6 +1772,7 @@ pub fn ChatPanel(props: ChatPanelProps) -> Element {
             agent_thinking.set(false);
             agent_status_text.set(String::new());
             turn_stopped.set(false);
+            turn_seq.with_mut(|n| *n = n.wrapping_add(1));
 
             let seed = pentest_core::orchestrator::build_report_agent_seed_message(&manifest);
             let client = make_client();
@@ -1729,6 +1835,7 @@ pub fn ChatPanel(props: ChatPanelProps) -> Element {
             agent_thinking.set(false);
             agent_status_text.set(String::new());
             turn_stopped.set(false);
+            turn_seq.with_mut(|n| *n = n.wrapping_add(1));
             // Switch the active id; the subscription resource seeds history and
             // streams. Clear stale messages so the previous conversation doesn't
             // flash while the seed fetch runs.
@@ -2000,10 +2107,14 @@ pub fn ChatPanel(props: ChatPanelProps) -> Element {
                     let kind_class = match notice.kind {
                         ChatNoticeKind::TokenLimit => "chat-notice chat-notice--limit",
                         ChatNoticeKind::UpstreamError => "chat-notice chat-notice--error",
+                        ChatNoticeKind::Success => "chat-notice chat-notice--success",
+                        ChatNoticeKind::Info => "chat-notice chat-notice--info",
                     };
                     let icon = match notice.kind {
                         ChatNoticeKind::TokenLimit => "⏱",
                         ChatNoticeKind::UpstreamError => "⚠",
+                        ChatNoticeKind::Success => "✓",
+                        ChatNoticeKind::Info => "ℹ",
                     };
                     let title = notice.title.clone();
                     let detail = notice.detail.clone();
@@ -2051,6 +2162,7 @@ pub fn ChatPanel(props: ChatPanelProps) -> Element {
                     on_send: send_message.clone(),
                     is_sending: is_sending,
                     agent_thinking: agent_thinking,
+                    on_stop,
                 }
             }
         }
@@ -2060,7 +2172,7 @@ pub fn ChatPanel(props: ChatPanelProps) -> Element {
 #[cfg(test)]
 mod turn_stopped_tests {
     use super::{status_label, turn_stopped_after};
-    use pentest_core::matrix::AgentStatus;
+    use pentest_core::matrix::{apply_event, AgentStatus, ConversationStreamEvent};
 
     /// Fold a status sequence the way `apply_outcome` does.
     fn fold(start: bool, seq: &[AgentStatus]) -> bool {
@@ -2118,5 +2230,57 @@ mod turn_stopped_tests {
         assert!(AgentStatus::Cancelled.is_terminal());
         // status_label is only used for non-terminal statuses; unchanged.
         assert_eq!(status_label(AgentStatus::Processing), "Thinking...");
+    }
+
+    #[test]
+    fn stop_preserves_partial_streamed_text_and_flags_interrupted() {
+        // Simulate a Stop during a live turn: partial text has streamed in,
+        // then the server publishes CANCELLED and the IDLE that follows it
+        // (the sequence matrix#4684's stopAgentStream produces).
+        let mut msgs = Vec::new();
+        let _ = apply_event(
+            &mut msgs,
+            &ConversationStreamEvent::PartStreaming {
+                message_id: "m1".to_string(),
+                content: "Let me start the scan".to_string(),
+            },
+        );
+        let _ = apply_event(
+            &mut msgs,
+            &ConversationStreamEvent::PartStreaming {
+                message_id: "m1".to_string(),
+                content: "Let me start the scan against the target".to_string(),
+            },
+        );
+
+        let mut stopped = false;
+        let ev_cancelled = ConversationStreamEvent::Status {
+            status: AgentStatus::Cancelled,
+            error: None,
+            tool_name: None,
+        };
+        let _ = apply_event(&mut msgs, &ev_cancelled);
+        stopped = turn_stopped_after(stopped, AgentStatus::Cancelled);
+        let ev_idle = ConversationStreamEvent::Status {
+            status: AgentStatus::Idle,
+            error: None,
+            tool_name: None,
+        };
+        let _ = apply_event(&mut msgs, &ev_idle);
+        stopped = turn_stopped_after(stopped, AgentStatus::Idle);
+
+        // The partial streamed content is retained in the transcript (never
+        // discarded by the CANCELLED/IDLE events) and the turn is flagged
+        // interrupted so the UI renders the "Stopped" marker.
+        assert!(
+            msgs.iter()
+                .any(|m| m.text == "Let me start the scan against the target"),
+            "partial text must survive the stop, got: {:?}",
+            msgs.iter().map(|m| m.text.as_str()).collect::<Vec<_>>()
+        );
+        assert!(
+            stopped,
+            "turn must be flagged interrupted after CANCELLED->IDLE"
+        );
     }
 }
