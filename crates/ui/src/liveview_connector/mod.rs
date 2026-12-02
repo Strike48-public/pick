@@ -1054,6 +1054,12 @@ impl LiveViewConnector {
 
         let identities = loaded_identities.store;
 
+        // Pick's tool limit, and the SDK request limit sized above it, so a
+        // call over the limit gets Pick's `pick_busy` refusal instead of
+        // waiting for an SDK permit (strikekit-multi-pick task 5.9).
+        let call_slots = pick_connector::CallSlots::from_env();
+        pick_connector::apply_sdk_request_limit(&mut sdk_config, &call_slots);
+
         // Build the PickConnector that implements BaseConnector
         let pick_connector = Arc::new(pick_connector::PickConnector {
             tools: self.tools.clone(),
@@ -1072,7 +1078,7 @@ impl LiveViewConnector {
             matrix_api_url: self.derive_matrix_api_url(),
             identities: Arc::new(identities),
             budget: pentest_core::budget::SessionBudget::default_for(self.config.aggression_level),
-            call_slots: pick_connector::CallSlots::from_env(),
+            call_slots,
             sandbox_probe: pentest_platform::workspace_confining_sandbox,
         });
 
