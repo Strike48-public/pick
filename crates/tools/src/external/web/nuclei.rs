@@ -135,7 +135,9 @@ impl PentestTool for NucleiTool {
 /// Output uses `-jsonl` (one JSON object per line). Nuclei v3 removed the old
 /// `-json` flag; passing it makes nuclei print `flag provided but not
 /// defined: -json` and exit before any template is loaded. `-nc` keeps ANSI
-/// colour codes out of stderr so failure messages stay readable. The update
+/// colour codes out of stderr so failure messages stay readable. `-or` drops
+/// the full HTTP request/response pair from each JSONL record (about 65 KB
+/// per HTTP finding), which keeps the raw `stdout` in the result small. The update
 /// check is left enabled on purpose: on a fresh install it is what downloads
 /// the community templates (the image does not ship them).
 fn build_nuclei_args(params: &Value, target: &str) -> Vec<String> {
@@ -152,7 +154,8 @@ fn build_nuclei_args(params: &Value, target: &str) -> Vec<String> {
         .arg("-rate-limit", &rate_limit.to_string())
         .arg("-c", &concurrency.to_string())
         .flag("-jsonl")
-        .flag("-nc");
+        .flag("-nc")
+        .flag("-or");
 
     if silent {
         builder = builder.flag("-silent");
@@ -227,7 +230,11 @@ fn failure_detail(stdout: &str, stderr: &str) -> String {
     }
 }
 
-/// Parse nuclei JSON output (one JSON object per line)
+/// Parse nuclei JSON output (one JSON object per line).
+///
+/// The result keeps nuclei's native JSONL as `stdout` next to the summary, so
+/// consumers that parse native nuclei records (StrikeKit's findings ingest) get
+/// the scanner's own output instead of only this summary.
 fn parse_nuclei_output(stdout: &str, target: &str) -> Result<Value> {
     let mut vulnerabilities = Vec::new();
 
@@ -283,6 +290,7 @@ fn parse_nuclei_output(stdout: &str, target: &str) -> Result<Value> {
         "vulnerabilities": vulnerabilities,
         "count": count,
         "summary": summary,
+        "stdout": stdout,
     }))
 }
 
@@ -312,6 +320,7 @@ mod tests {
         assert!(args.iter().any(|a| a == "-jsonl"), "{args:?}");
         assert!(!args.iter().any(|a| a == "-json"), "{args:?}");
         assert!(args.iter().any(|a| a == "-nc"), "{args:?}");
+        assert!(args.iter().any(|a| a == "-or"), "{args:?}");
     }
 
     #[test]
@@ -374,6 +383,8 @@ mod tests {
         assert_eq!(f["type"], "http");
         assert_eq!(f["matched_at"], "http://10.0.0.5:3000/login");
         assert_eq!(f["extracted_results"], json!(["12.1.0"]));
+        // Native JSONL is passed through for downstream parsers.
+        assert_eq!(v["stdout"], json!(stdout));
     }
 
     #[test]
@@ -382,6 +393,7 @@ mod tests {
         assert_eq!(v["count"], 0);
         assert_eq!(v["summary"], "No vulnerabilities found");
         assert_eq!(v["target"], TARGET);
+        assert_eq!(v["stdout"], "");
     }
 
     #[test]
