@@ -370,8 +370,26 @@ pub fn redact(input: &str) -> String {
         });
     let s = re.jwt.replace_all(&s, REDACTION);
     let s = re.long_hex.replace_all(&s, REDACTION);
-    let s = re.long_b64.replace_all(&s, REDACTION);
+    let s = re.long_b64.replace_all(&s, |caps: &regex::Captures| {
+        let run = &caps[0];
+        if lowercase_path(run) {
+            run.to_string()
+        } else {
+            REDACTION.to_string()
+        }
+    });
     s.into_owned()
+}
+
+/// True for a `long_b64` match that is a file path, not encoded data: it has a
+/// `/` and no uppercase letter or `+`. A nuclei template path such as
+/// `templates/http/exposures/configs/grafana` is 40 base64-alphabet characters
+/// but is evidence, not a secret. Random base64 of that length has an
+/// uppercase letter with near certainty, so real secrets (and a base64 value
+/// that contains `/`) are still redacted; a mixed-case path is over-redacted,
+/// the safe direction.
+fn lowercase_path(run: &str) -> bool {
+    run.contains('/') && !run.chars().any(|c| c.is_ascii_uppercase() || c == '+')
 }
 
 #[cfg(test)]
@@ -579,6 +597,46 @@ mod tests {
         let cmd = "nmap -sV -p 1-1024 192.168.1.1";
         let out = redact(cmd);
         assert_eq!(out, cmd);
+    }
+
+    #[test]
+    fn redact_keeps_a_nuclei_template_path() {
+        // The template path nuclei prints in its JSONL result. Its run
+        // `templates/http/exposures/configs/grafana` is 40 base64-alphabet
+        // characters and was redacted as a base64 secret.
+        let line = r#"{"template-id":"grafana-metrics-exposure","template-path":"/data/connector/.local/nuclei-templates/http/exposures/configs/grafana-metrics-exposure.yaml"}"#;
+        assert_eq!(redact(line), line);
+    }
+
+    #[test]
+    fn redact_keeps_long_lowercase_paths() {
+        let path = "/usr/share/wordlists/seclists/discovery/webcontent/common.txt";
+        assert_eq!(redact(path), path);
+    }
+
+    #[test]
+    fn redact_strips_long_base64_values() {
+        // Mixed case with `/` and `+`: encoded data, redacted.
+        let b64 = "aGVsbG8gd29ybGQ/c2VjcmV0K3Rva2VuL3ZhbHVlcw+AbCdEfGh1234==";
+        let out = redact(&format!("value {b64} end"));
+        assert!(out.contains(REDACTION), "{out}");
+        assert!(!out.contains("c2VjcmV0K3Rva2Vu"), "{out}");
+
+        // No `/` at all: still redacted, whatever the case.
+        let plain = "QWxhZGRpbjpvcGVuIHNlc2FtZQQWxhZGRpbjpvcGVuIHNlc2FtZQ";
+        assert!(redact(plain).contains(REDACTION));
+
+        // Upper case and digits only (a base32-style secret): still redacted.
+        let base32 = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
+        assert!(redact(base32).contains(REDACTION));
+
+        // A `/` with an upper-case letter is not a lowercase path: redacted.
+        let slashed = "abcdefghijklmnopqrstuvwxyz/abcdefghijklmnopQ";
+        assert!(redact(slashed).contains(REDACTION));
+
+        // A `/` with a `+` is not a path: redacted.
+        let plus = "abcdefghijklmnopqrstuvwxyz+abcdefghijklmnop/q";
+        assert!(redact(&format!("x {plus} y")).contains(REDACTION));
     }
 
     #[test]
