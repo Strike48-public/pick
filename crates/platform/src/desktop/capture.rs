@@ -164,8 +164,18 @@ pub async fn start_traffic_capture() -> Result<CaptureHandle> {
     let capture_packets = packets.clone();
 
     tokio::spawn(async move {
-        if let Err(e) = run_capture(capture_running, capture_packets).await {
-            tracing::error!("Capture error: {}", e);
+        // libpcap reads block the thread (up to the 1 s read timeout, and
+        // forever in a loop): run them on the blocking pool. On an async
+        // worker the loop never yields, so with one worker (a Pick limited to
+        // one CPU) it starves every other task — the Matrix session, its
+        // heartbeats and `matrix.deadline_ms` timers, the health endpoint —
+        // and the Pick stops answering until it is restarted.
+        match tokio::task::spawn_blocking(move || run_capture(capture_running, capture_packets))
+            .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::error!("Capture error: {}", e),
+            Err(e) => tracing::error!("Capture task failed: {}", e),
         }
         CAPTURES.write().await.remove(&capture_id);
         // If the background task ends on its own (error or device EOF),
@@ -190,11 +200,10 @@ pub async fn start_traffic_capture() -> Result<CaptureHandle> {
     ))
 }
 
+/// The capture loop. Blocking: it runs on tokio's blocking pool
+/// (`spawn_blocking`), never on an async worker.
 #[cfg(feature = "pcap")]
-async fn run_capture(
-    running: Arc<AtomicBool>,
-    packets: Arc<RwLock<Vec<PacketInfo>>>,
-) -> Result<()> {
+fn run_capture(running: Arc<AtomicBool>, packets: Arc<RwLock<Vec<PacketInfo>>>) -> Result<()> {
     use pcap::{Capture, Device};
 
     // Find the default device
@@ -214,7 +223,7 @@ async fn run_capture(
         match cap.next_packet() {
             Ok(packet) => {
                 if let Some(info) = parse_packet(packet.data) {
-                    let mut pkts = packets.write().await;
+                    let mut pkts = packets.blocking_write();
                     pkts.push(info);
                     // Keep only the most recent packets
                     if pkts.len() > MAX_PACKET_BUFFER_SIZE {
