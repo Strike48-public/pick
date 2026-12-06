@@ -97,6 +97,11 @@ RUN RUST_TARGET=$(cat /tmp/rust-target) && \
 # ----------------------------------------------------------
 FROM kalilinux/kali-rolling AS runtime
 
+# zstd (in the package list below): the command sandbox (bwrap/proot) builds
+# its rootfs from the pinned Arch bootstrap, a .tar.zst that GNU tar unpacks by
+# running the zstd binary. Without it the rootfs never extracts and every
+# sandboxed tool call fails closed ("Rootfs extraction incomplete").
+
 # Pin sources.list to the kali.download CDN before updating. The default Kali
 # mirror rotation occasionally serves an apt index ahead of one or more backing
 # mirrors, which produces 404s during the install step for transitive deps
@@ -145,6 +150,7 @@ RUN printf 'deb http://kali.download/kali kali-rolling main contrib non-free non
         masscan \
         rustscan \
         theharvester \
+        zstd \
     && apt-get clean && rm -rf /var/lib/apt/lists/*
 
 # projectdiscovery httpx — NOT from Kali apt. Kali's `httpx` (0.28.x) is the

@@ -17,6 +17,7 @@ pub mod wsl_install;
 use crate::traits::CommandResult;
 use config::{SandboxBackend, SandboxConfig, SandboxError, SandboxResult};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::sync::OnceCell;
@@ -93,11 +94,38 @@ pub fn current_backend() -> Option<config::SandboxBackend> {
 
 /// The backend that confines tool commands to their own workspace right now,
 /// or `None` when commands run on the host (sandbox off), the manager has not
-/// initialized yet, or the backend leaves the host disk visible (WSL). Fails
-/// closed: only a known, confining backend counts. Like [`current_backend`],
-/// it never initializes the manager.
+/// initialized yet, its environment has not been verified usable (see
+/// [`verified_backend`]), or the backend leaves the host disk visible (WSL).
+/// Fails closed: only a known, confining, verified backend counts. Like
+/// [`current_backend`], it never initializes the manager.
 pub fn workspace_confining_backend() -> Option<SandboxBackend> {
-    confining(super::command::is_sandbox_enabled(), current_backend())
+    confining(
+        super::command::is_sandbox_enabled(),
+        verified_backend(SANDBOX_MANAGER.get().map(Arc::as_ref)),
+    )
+}
+
+/// The manager's backend, but only once its last [`SandboxManager::ensure_ready`]
+/// succeeded. A backend whose environment cannot run a command (the rootfs
+/// failed to extract, the Docker image or WSL distro is missing) does not
+/// count: every command on it fails closed, so it confines nothing usable and
+/// Pick must not claim engagement isolation for it.
+fn verified_backend(manager: Option<&SandboxManager>) -> Option<SandboxBackend> {
+    manager
+        .filter(|manager| manager.is_verified())
+        .map(SandboxManager::backend)
+}
+
+/// Initialize the sandbox manager and set up its environment now (for bwrap
+/// and proot, download and provision the rootfs), instead of on the first tool
+/// call. Returns the backend once it is verified usable. Pick calls this at
+/// connector start when the sandbox is on, so it can advertise engagement
+/// isolation without waiting for a call, and so a sandbox that cannot work is
+/// reported at start rather than on every call.
+pub async fn warm_up() -> SandboxResult<SandboxBackend> {
+    let manager = get_sandbox_manager().await?;
+    manager.ensure_ready().await?;
+    Ok(manager.backend())
 }
 
 fn confining(enabled: bool, backend: Option<SandboxBackend>) -> Option<SandboxBackend> {
@@ -152,6 +180,9 @@ pub struct SandboxManager {
     config: SandboxConfig,
     rootfs_manager: rootfs::RootfsManager,
     state: Mutex<ManagerState>,
+    /// Whether the last [`Self::ensure_ready`] succeeded: the environment is
+    /// set up and commands can run. Read by [`workspace_confining_backend`].
+    verified: AtomicBool,
 }
 
 #[derive(Debug)]
@@ -180,6 +211,7 @@ impl SandboxManager {
             config,
             rootfs_manager,
             state,
+            verified: AtomicBool::new(false),
         })
     }
 
@@ -192,12 +224,17 @@ impl SandboxManager {
     /// real executor, so this constructor lets those tests run in CI.
     #[cfg(test)]
     fn with_backend_for_test(backend: SandboxBackend) -> Self {
-        let config = SandboxConfig::default();
+        Self::with_config_for_test(backend, SandboxConfig::default())
+    }
+
+    #[cfg(test)]
+    fn with_config_for_test(backend: SandboxBackend, config: SandboxConfig) -> Self {
         let rootfs_manager = rootfs::RootfsManager::new(config.clone());
         Self {
             config,
             rootfs_manager,
             state: Mutex::new(ManagerState { backend }),
+            verified: AtomicBool::new(false),
         }
     }
 
@@ -352,11 +389,33 @@ impl SandboxManager {
             return Ok(());
         }
         state.backend = new_backend;
+        // The new backend's environment has not been through `ensure_ready`
+        // yet; it counts as verified again once the next call succeeds.
+        self.verified.store(false, Ordering::SeqCst);
         Ok(())
     }
 
-    /// Ensure the sandbox environment is fully set up
+    /// Whether the sandbox environment was verified usable: the last
+    /// [`Self::ensure_ready`] succeeded. `false` before the first one.
+    pub fn is_verified(&self) -> bool {
+        self.verified.load(Ordering::SeqCst)
+    }
+
+    /// Ensure the sandbox environment is fully set up. Records the outcome
+    /// ([`Self::is_verified`]): a failure, including one after an earlier
+    /// success, marks the sandbox unusable until a later call succeeds.
     pub async fn ensure_ready(&self) -> SandboxResult<()> {
+        let result = self.set_up().await;
+        self.verified.store(result.is_ok(), Ordering::SeqCst);
+        if let Err(e) = &result {
+            tracing::error!(
+                "[SandboxManager::ensure_ready] sandbox environment is not usable; commands fail closed: {e}"
+            );
+        }
+        result
+    }
+
+    async fn set_up(&self) -> SandboxResult<()> {
         let backend = self.lock_state()?.backend;
 
         match backend {
@@ -523,6 +582,58 @@ mod tests {
         }
         assert_eq!(confining(true, Some(SandboxBackend::Wsl)), None);
         assert_eq!(confining(true, None), None);
+    }
+
+    /// Engagement isolation must not be claimed for a sandbox that cannot run
+    /// a command. A manager whose environment was never set up, or whose setup
+    /// failed (the k3s Pick image without `zstd` could not extract the rootfs,
+    /// so every call failed closed), has no verified backend. Counting the
+    /// backend as soon as the manager exists turns this red.
+    #[tokio::test]
+    async fn only_a_verified_environment_counts_as_confining() {
+        // A data dir under a regular file: rootfs setup fails at once, before
+        // any download.
+        let config = SandboxConfig {
+            data_dir: std::path::PathBuf::from("/dev/null/pick-sandbox"),
+            ..SandboxConfig::default()
+        };
+        let manager = SandboxManager::with_config_for_test(SandboxBackend::Bwrap, config);
+
+        // Initialized, not yet set up: nothing confines commands yet.
+        assert!(!manager.is_verified());
+        assert_eq!(verified_backend(Some(&manager)), None);
+        assert_eq!(confining(true, verified_backend(Some(&manager))), None);
+
+        // Setup fails: still none, and the failure is returned.
+        assert!(manager.ensure_ready().await.is_err());
+        assert!(!manager.is_verified());
+        assert_eq!(confining(true, verified_backend(Some(&manager))), None);
+
+        // Setup succeeded: the backend counts.
+        manager.verified.store(true, Ordering::SeqCst);
+        assert_eq!(
+            confining(true, verified_backend(Some(&manager))),
+            Some(SandboxBackend::Bwrap)
+        );
+
+        // It fails again later (the rootfs went away): it stops counting.
+        assert!(manager.ensure_ready().await.is_err());
+        assert_eq!(confining(true, verified_backend(Some(&manager))), None);
+        assert_eq!(verified_backend(None), None);
+    }
+
+    /// A backend switch (the PTY shell's EACCES fallback) has not been set up
+    /// on the new backend, so it is not verified until the next setup.
+    #[test]
+    fn a_backend_switch_needs_a_new_verification() {
+        let manager = SandboxManager::with_backend_for_test(SandboxBackend::Bwrap);
+        manager.verified.store(true, Ordering::SeqCst);
+        manager.try_fallback_to(SandboxBackend::Bwrap).unwrap();
+        assert!(manager.is_verified(), "same backend keeps its verification");
+
+        manager.try_fallback_to(SandboxBackend::Proot).unwrap();
+        assert!(!manager.is_verified());
+        assert_eq!(verified_backend(Some(&manager)), None);
     }
 
     // Ignored: this touches the network. On a host without bwrap/proot (e.g. a

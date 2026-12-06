@@ -1100,6 +1100,14 @@ impl LiveViewConnector {
             self.shutdown.clone(),
         );
 
+        // Set the sandbox up now rather than on the first tool call. Pick
+        // advertises engagement isolation only once the sandbox is verified
+        // usable (`workspace_confining_sandbox`), so without this a freshly
+        // started Pick withholds it until some engagement has run a call on
+        // it, and a sandbox that cannot work (no `zstd` to unpack the rootfs,
+        // no SYS_ADMIN for bwrap) would only show as failing calls.
+        pick_connector::PickConnector::spawn_sandbox_warm_up(pick_connector.clone());
+
         // Get shutdown handle so we can stop the runner from our shutdown method
         let shutdown_handle = runner.shutdown_handle();
         let shutdown_flag = self.shutdown.clone();
