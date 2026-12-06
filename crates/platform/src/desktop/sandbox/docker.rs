@@ -301,29 +301,20 @@ impl DockerExecutor {
         // container on cancel/timeout. Disarmed on observed normal exit
         // (`--rm` already removed it, and the name could be reused by then).
 
-        // Wait with timeout
-        match tokio::time::timeout(timeout, crate::desktop::wait_for_child_output(child)).await {
-            Ok(result) => {
-                container_guard.disarm();
-                let (stdout, stderr, exit_code) = result?;
-                Ok(CommandResult::success(
-                    stdout,
-                    stderr,
-                    exit_code,
-                    start.elapsed().as_millis() as u64,
-                ))
-            }
-            Err(_) => {
-                // Timeout: stop the still-running container now (not just the
-                // client), then disarm.
-                container_guard.kill_now();
-                Ok(CommandResult::timeout(
-                    String::new(),
-                    "Command timed out".to_string(),
-                    start.elapsed().as_millis() as u64,
-                ))
-            }
+        // Wait with timeout. A timed-out run keeps what it printed before the
+        // limit, flagged `timed_out`.
+        let output = match crate::desktop::wait_for_child_output_within(child, timeout).await {
+            Ok(output) => output,
+            Err(e) => return Err(SandboxError::Io(e)),
+        };
+        if output.timed_out {
+            // Timeout: stop the still-running container now (not just the
+            // client).
+            container_guard.kill_now();
+        } else {
+            container_guard.disarm();
         }
+        Ok(output.into_result(start))
     }
 }
 

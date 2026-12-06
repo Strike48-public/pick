@@ -124,6 +124,14 @@ impl PentestTool for NucleiTool {
                 .execute_command("nuclei", &args_refs, Duration::from_secs(timeout_secs))
                 .await?;
 
+            if result.timed_out {
+                return interpret_timed_out_nuclei_run(
+                    &result.stdout,
+                    &result.stderr,
+                    &target,
+                    timeout_secs,
+                );
+            }
             interpret_nuclei_run(result.exit_code, &result.stdout, &result.stderr, &target)
         })
         .await
@@ -214,6 +222,38 @@ fn interpret_nuclei_run(exit_code: i32, stdout: &str, stderr: &str, target: &str
             stray.join(" | ")
         )));
     }
+    Ok(result)
+}
+
+/// Turn a nuclei run cut off by the tool's own `timeout` into a tool result.
+///
+/// Nuclei prints each finding as one JSONL line as soon as it matches, so the
+/// findings printed before the limit are real. They are returned as a partial
+/// result (`timed_out: true`, `partial: true`, the summary saying the scan did
+/// not finish) instead of being dropped. A run that printed no finding before
+/// the limit is a failure: it is not a clean "no vulnerabilities".
+fn interpret_timed_out_nuclei_run(
+    stdout: &str,
+    stderr: &str,
+    target: &str,
+    timeout_secs: u64,
+) -> Result<Value> {
+    let mut result = parse_nuclei_output(stdout, target)?;
+    if result["count"] == 0 {
+        return Err(pentest_core::error::Error::ToolExecution(format!(
+            "nuclei timed out after {timeout_secs}s before reporting any finding on {target}; \
+             the scan did not finish, so this is not a clean result. Raise `timeout` or \
+             narrow the selection (templates, tags, severity). nuclei said: {}",
+            failure_detail("", stderr)
+        )));
+    }
+    let summary = format!(
+        "Timed out after {timeout_secs}s; the scan did not finish. Partial results: {}",
+        result["summary"].as_str().unwrap_or_default()
+    );
+    result["summary"] = json!(summary);
+    result["timed_out"] = json!(true);
+    result["partial"] = json!(true);
     Ok(result)
 }
 
@@ -444,5 +484,28 @@ mod tests {
         let stdout = format!("[INF] banner\n{GRAFANA_LINE}\n");
         let v = interpret_nuclei_run(0, &stdout, "", TARGET).unwrap();
         assert_eq!(v["count"], 1);
+    }
+
+    #[test]
+    fn timed_out_run_keeps_the_findings_printed_before_the_limit() {
+        let stdout = format!("{GRAFANA_LINE}\n");
+        let v = interpret_timed_out_nuclei_run(&stdout, "Command timed out", TARGET, 240).unwrap();
+        assert_eq!(v["count"], 1);
+        assert_eq!(v["timed_out"], true);
+        assert_eq!(v["partial"], true);
+        assert_eq!(v["vulnerabilities"][0]["template_id"], "grafana-detect");
+        assert_eq!(v["stdout"], json!(stdout));
+        let summary = v["summary"].as_str().unwrap();
+        assert!(summary.starts_with("Timed out after 240s"), "{summary}");
+        assert!(summary.contains("Found 1 vulnerabilities"), "{summary}");
+    }
+
+    #[test]
+    fn timed_out_run_without_findings_is_a_failure_not_a_clean_result() {
+        let err = interpret_timed_out_nuclei_run("", "Command timed out", TARGET, 60)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("timed out after 60s"), "{err}");
+        assert!(err.contains("not a clean result"), "{err}");
     }
 }
