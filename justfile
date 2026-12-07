@@ -1647,6 +1647,10 @@ test:
 clean:
     cargo clean
 
+# Pull the shared PII name list into ~/.config/strike48/pii-names (decrypts it from dev-secrets)
+pii-pull *args:
+    scripts/get-pii-names.sh {{args}}
+
 # ============ Tailwind CSS ============
 
 # Build Tailwind CSS v4 output (requires npm install in crates/ui/)

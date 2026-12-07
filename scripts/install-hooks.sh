@@ -13,30 +13,22 @@ echo "Installing git hooks from .githooks/ ..."
 git config core.hooksPath .githooks
 chmod +x .githooks/* scripts/check-pii.sh
 
-# Seed the local (gitignored) PII name list from the example if it's missing,
-# so the PII hooks have a list to scan against. The scanner fails loud without
-# one; edit .pii-names.local to add the real customer/tenant names.
-if [[ ! -f .pii-names.local && -f .pii-names.local.example ]]; then
-    cp .pii-names.local.example .pii-names.local
-    echo "Created .pii-names.local from the example - edit it to add the real names."
-fi
-
 echo ""
 echo "Hooks installed. The following hooks will run on every commit:"
 echo "  - pre-commit: scans staged changes for customer names (PII) and secrets (gitleaks, if installed)"
 echo "  - commit-msg: scans commit messages for customer names (PII)"
 
-# Make the placeholder-only state obvious: if the local list is still identical
-# to the committed example, the hooks scan against placeholder names only and
-# provide no real protection until an operator fills in the real list. The real
-# names are secret and distributed out-of-band, so CI (with the PII_NAMES
-# secret) remains the authoritative gate - see scripts/check-pii.sh.
-if [[ -f .pii-names.local && -f .pii-names.local.example ]] \
-    && cmp -s .pii-names.local .pii-names.local.example; then
-    echo ""
-    echo "WARNING: .pii-names.local still contains only the placeholder example names."
-    echo "         The local hooks scan against placeholders and will NOT catch real"
-    echo "         customer names until you edit .pii-names.local with the real list."
+echo ""
+# Report where the PII hooks will get their name list. Do NOT seed a
+# placeholder .pii-names.local: it would override the shared list that
+# `just pii-pull` writes (scripts/check-pii.sh reads $PII_NAMES, $PII_NAMES_FILE,
+# .pii-names.local, then the shared list). Without any list the hooks block.
+SHARED_PII_LIST="${XDG_CONFIG_HOME:-${HOME:-}/.config}/strike48/pii-names"
+if [[ -f "$REPO_ROOT/.pii-names.local" ]]; then
+    echo "NOTE: .pii-names.local overrides the shared PII list; delete it to use $SHARED_PII_LIST."
+elif [[ ! -f "$SHARED_PII_LIST" ]]; then
+    echo "No PII name list yet: run 'just pii-pull' (needs access to Strike48/dev-secrets)."
+    echo "Until then the PII hooks block every commit."
 fi
 
 echo ""
