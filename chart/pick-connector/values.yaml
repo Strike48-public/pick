@@ -33,11 +33,14 @@ strikehub:
   # Optional Unix socket path for StrikeHub IPC
   socket: ""
 
-# -- Persistence for credential / settings storage
+# -- Persistence for credential / settings storage, and for the command
+# sandbox's rootfs when the sandbox is on (pick.sandbox.enabled): Pick keeps
+# it under HOME (/data/connector), and setting it up takes about 770 MB. Keep
+# the size well above that, or turn the sandbox off.
 persistence:
   enabled: false
   storageClass: ""
-  size: 256Mi
+  size: 2Gi
   accessModes:
     - ReadWriteOnce
 
@@ -55,6 +58,13 @@ rbac:
 # -- Pick agent settings
 pick:
   logLevel: info
+  sandbox:
+    # Run tool commands in Pick's command sandbox (bwrap/proot). When on, Pick
+    # downloads and sets up the sandbox rootfs (about 770 MB) at start, and
+    # advertises engagement isolation only once a command runs in it. Set to
+    # false to run tools directly in the container (sets DISABLE_SANDBOX=true):
+    # no setup at start, and no engagement isolation advertised.
+    enabled: true
 
 # -- Pod-level overrides
 replicaCount: 1
