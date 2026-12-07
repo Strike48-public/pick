@@ -381,15 +381,31 @@ pub fn redact(input: &str) -> String {
     s.into_owned()
 }
 
-/// True for a `long_b64` match that is a file path, not encoded data: it has a
-/// `/` and no uppercase letter or `+`. A nuclei template path such as
+/// Longest `/`-separated segment a kept lowercase path may have, exclusive.
+/// Path components are short words; a token in a URL path (a reset link, an
+/// invite code) is one long segment.
+const PATH_SEGMENT_LIMIT: usize = 24;
+
+/// True for a `long_b64` match that is a file path, not encoded data: no
+/// uppercase letter or `+`, and every `/`-separated segment shorter than
+/// [`PATH_SEGMENT_LIMIT`]. A nuclei template path such as
 /// `templates/http/exposures/configs/grafana` is 40 base64-alphabet characters
-/// but is evidence, not a secret. Random base64 of that length has an
-/// uppercase letter with near certainty, so real secrets (and a base64 value
-/// that contains `/`) are still redacted; a mixed-case path is over-redacted,
-/// the safe direction.
+/// but is evidence, not a secret.
+///
+/// - Random base64 of that length has an uppercase letter with near
+///   certainty, so a base64 value is still redacted even when it contains `/`.
+/// - Lowercase base32 and base36 tokens have no uppercase letter, so the
+///   segment limit is what redacts them, for example the token in
+///   `/account/reset/k3j9x2m7q4w8z1v6b5n0t3r7y2u9p4s8`. A token shorter than
+///   the limit is not caught.
+/// - A run of 40 or more characters with every segment under the limit has a
+///   `/`, so a lowercase run without one is always redacted.
+/// - A mixed-case path is over-redacted, the safe direction.
 fn lowercase_path(run: &str) -> bool {
-    run.contains('/') && !run.chars().any(|c| c.is_ascii_uppercase() || c == '+')
+    !run.chars().any(|c| c.is_ascii_uppercase() || c == '+')
+        && run
+            .split('/')
+            .all(|segment| segment.len() < PATH_SEGMENT_LIMIT)
 }
 
 #[cfg(test)]
@@ -630,13 +646,39 @@ mod tests {
         let base32 = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
         assert!(redact(base32).contains(REDACTION));
 
-        // A `/` with an upper-case letter is not a lowercase path: redacted.
-        let slashed = "abcdefghijklmnopqrstuvwxyz/abcdefghijklmnopQ";
+        // Short segments but an upper-case letter: not a lowercase path,
+        // redacted.
+        let slashed = "abcdefghij/klmnopqrst/uvwxyzabcd/efghijklmQ";
         assert!(redact(slashed).contains(REDACTION));
 
-        // A `/` with a `+` is not a path: redacted.
-        let plus = "abcdefghijklmnopqrstuvwxyz+abcdefghijklmnop/q";
+        // Short segments but a `+`: not a path, redacted.
+        let plus = "abcdefghij/klmnopqrst/uvwxyz+abc/efghijklmn";
         assert!(redact(&format!("x {plus} y")).contains(REDACTION));
+
+        // Lowercase with no `/` at all (a lowercase base32 secret): redacted.
+        let lower = "mfrggzdfmztwq2lknnwg23tpobyxe43uov3ho6dz";
+        assert!(redact(&format!("x {lower} y")).contains(REDACTION));
+    }
+
+    /// Review of pick#662: lowercase base36/base32 tokens in URL paths have no
+    /// uppercase letter, so they must be caught by their length. Both were
+    /// redacted before the lowercase-path rule and must stay redacted.
+    #[test]
+    fn redact_strips_lowercase_tokens_in_url_paths() {
+        for (url, token) in [
+            (
+                "https://app.example.com/account/reset/k3j9x2m7q4w8z1v6b5n0t3r7y2u9p4s8",
+                "k3j9x2m7q4w8z1v6b5n0t3r7y2u9p4s8",
+            ),
+            (
+                "http://h.example.com/invite/mfrggzdfmztwq2lknnwg23tpobyxe43uov3ho6dzpi2dgnbv",
+                "mfrggzdfmztwq2lknnwg23tpobyxe43uov3ho6dzpi2dgnbv",
+            ),
+        ] {
+            let out = redact(url);
+            assert!(out.contains(REDACTION), "{out}");
+            assert!(!out.contains(token), "{out}");
+        }
     }
 
     #[test]
