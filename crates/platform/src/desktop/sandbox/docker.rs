@@ -39,7 +39,7 @@ fn dockerfile_contents_for(aarch64: bool) -> String {
     let blackarch_block = if aarch64 {
         "RUN printf '\\n[blackarch]\\nServer = https://blackarch.org/blackarch/$repo/os/$arch\\nSigLevel = Never\\n' >> /etc/pacman.conf".to_string()
     } else {
-        "RUN curl -sL https://blackarch.org/strap.sh -o /tmp/strap.sh && \\\n    chmod +x /tmp/strap.sh && \\\n    /tmp/strap.sh && \\\n    rm /tmp/strap.sh".to_string()
+        "RUN curl -sL https://blackarch.org/strap.sh -o /tmp/strap.sh && \\\n    echo \"dc0737cc75d64d03e9ec2212f989f17cdcf0162c2db5980e256093e293abfb8b  /tmp/strap.sh\" | sha256sum -c - && \\\n    chmod +x /tmp/strap.sh && \\\n    /tmp/strap.sh && \\\n    rm /tmp/strap.sh".to_string()
     };
     // Final DB sync. On aarch64 tolerate failure (`|| true`): BlackArch's arm64
     // repo coverage is partial, and a 404 on its db must not abort the whole
@@ -301,29 +301,20 @@ impl DockerExecutor {
         // container on cancel/timeout. Disarmed on observed normal exit
         // (`--rm` already removed it, and the name could be reused by then).
 
-        // Wait with timeout
-        match tokio::time::timeout(timeout, crate::desktop::wait_for_child_output(child)).await {
-            Ok(result) => {
-                container_guard.disarm();
-                let (stdout, stderr, exit_code) = result?;
-                Ok(CommandResult::success(
-                    stdout,
-                    stderr,
-                    exit_code,
-                    start.elapsed().as_millis() as u64,
-                ))
-            }
-            Err(_) => {
-                // Timeout: stop the still-running container now (not just the
-                // client), then disarm.
-                container_guard.kill_now();
-                Ok(CommandResult::timeout(
-                    String::new(),
-                    "Command timed out".to_string(),
-                    start.elapsed().as_millis() as u64,
-                ))
-            }
+        // Wait with timeout. A timed-out run keeps what it printed before the
+        // limit, flagged `timed_out`.
+        let output = match crate::desktop::wait_for_child_output_within(child, timeout).await {
+            Ok(output) => output,
+            Err(e) => return Err(SandboxError::Io(e)),
+        };
+        if output.timed_out {
+            // Timeout: stop the still-running container now (not just the
+            // client).
+            container_guard.kill_now();
+        } else {
+            container_guard.disarm();
         }
+        Ok(output.into_result(start))
     }
 }
 
@@ -516,6 +507,7 @@ RUN pacman-key --init && \
 
 # Add BlackArch repository and import its key
 RUN curl -sL https://blackarch.org/strap.sh -o /tmp/strap.sh && \
+    echo "dc0737cc75d64d03e9ec2212f989f17cdcf0162c2db5980e256093e293abfb8b  /tmp/strap.sh" | sha256sum -c - && \
     chmod +x /tmp/strap.sh && \
     /tmp/strap.sh && \
     rm /tmp/strap.sh

@@ -76,6 +76,40 @@ upstream `sdk-rs` PR.
 **Drop when:** an equivalent accessor lands upstream and pick moves to that
 release.
 
+## runner-reregisters-in-stream
+
+**Files:** `src/connector.rs`
+
+**Problem.** The runner reads `BaseConnector::metadata()` only when it builds a
+registration: on connect, and on the post-approval in-stream re-register. A
+connector whose advertised state changes later has no way to tell the server
+short of dropping the connection. Pick advertises `engagement_isolation` only
+while a sandbox confines tool commands; turning the sandbox off after
+registration left the Pick still claiming isolation, so Matrix could keep it
+Shared.
+
+**Change.** Add `ConnectorRunner::reregister(&self) -> Result<bool>`. It sends
+`build_register_request` (fresh `metadata()` and capabilities) on the live
+stream with the stored JWT and the session token while still valid, the same
+credentials as the post-approval in-stream re-register. The existing message
+loop handles the `RegisterResponse`. It returns `Ok(false)` without sending
+when there is no JWT yet or no stream (the next registration reads fresh
+metadata anyway). A failed send falls back the same way the post-approval path
+does: set `reconnect_with_jwt`, drop the stream, reconnect promptly.
+
+Server side, a register on the same stream for the same instance takes the
+same-connection path of the duplicate-instance fence (proceed, then session
+takeover with the new capabilities), the path the post-approval re-register
+already uses.
+
+**Tests.** `register_request_reads_current_metadata_each_time`,
+`reregister_is_a_noop_without_jwt_or_stream`.
+
+**Tracking:** local to this vendored fork (strikekit-multi-pick, Pick
+isolation capability refresh). Candidate for an upstream `sdk-rs` PR.
+
+**Drop when:** an equivalent lands upstream and pick moves to that release.
+
 ## loopback-api-url-is-not-an-allowlist
 
 **Files:** `src/auth/ott_provider.rs`

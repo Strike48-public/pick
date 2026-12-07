@@ -573,6 +573,41 @@ const DELETE_CONVERSATION_QUERY: &str = r#"
     }
 "#;
 
+/// Stop an in-flight agent turn (matrix#4684). The server-side `stopAgentStream`
+/// is non-retiring and bounded: it asks the running turn to halt, recalls
+/// in-flight connector jobs, and publishes `CANCELLED` then `IDLE` on the
+/// conversation stream. `true` means the stop was ACCEPTED — that includes the
+/// server's `:stop_pending` case, where uninterruptible tools may still be
+/// finishing — so the `CANCELLED` stream event, not this return value, is the
+/// real confirmation that the turn halted. `false` means nothing was in flight.
+const STOP_AGENT_QUERY: &str = r#"
+    mutation StopAgentStream($conversationId: ID!, $agentId: ID!) {
+        stopAgentStream(conversationId: $conversationId, agentId: $agentId)
+    }
+"#;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StopAgentData {
+    stop_agent_stream: Option<bool>,
+}
+
+impl StopAgentData {
+    /// Whether the server accepted the stop. A missing / null field reads as
+    /// "nothing was stopped", never as an accepted stop.
+    fn accepted(&self) -> bool {
+        self.stop_agent_stream.unwrap_or(false)
+    }
+}
+
+/// Upper bound on one `stopAgentStream` request. The shared reqwest client has
+/// no global timeout (long GraphQL calls rely on that), so the Stop control
+/// bounds its own call: a hung request must resolve to `Err` so the UI can give
+/// the Stop button back instead of waiting forever. Matrix itself bounds the
+/// server-side stop at ~5 s before answering `:stop_pending`, so 10 s leaves
+/// room for that plus the round trip.
+const STOP_AGENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 const GET_TOKEN_USAGE_STATS_QUERY: &str = r#"
     query GetTokenUsageStats {
         tokenUsageStats {
@@ -902,6 +937,59 @@ impl ChatClient for MatrixChatClient {
 // ---------------------------------------------------------------------------
 
 impl MatrixChatClient {
+    /// Stop the in-flight agent turn on `conversation_id` (the UI "Stop" control,
+    /// pick#490). Three-state result:
+    ///
+    /// * `Ok(true)` — the server accepted the stop. The turn may still be
+    ///   finishing uninterruptible tools (matrix's `:stop_pending`); the
+    ///   conversation stream's `CANCELLED` (then `IDLE`) is the confirmation.
+    /// * `Ok(false)` — the server answered but nothing was in flight (the turn
+    ///   already ended, or the stop raced the turn's start). No turn was cut.
+    /// * `Err(..)` — the stop request failed or was rejected: network failure,
+    ///   no answer within [`STOP_AGENT_TIMEOUT`], a non-2xx response, or GraphQL
+    ///   `errors` (e.g. an older Matrix without the mutation). The server-side
+    ///   state is UNKNOWN: the turn may still be running.
+    ///
+    /// Idempotent and safe to call repeatedly. This is a stop, not a retire:
+    /// the conversation remains fully usable afterwards.
+    pub async fn stop_agent(
+        &self,
+        conversation_id: &str,
+        agent_id: &str,
+    ) -> crate::error::Result<bool> {
+        self.stop_agent_within(conversation_id, agent_id, STOP_AGENT_TIMEOUT)
+            .await
+    }
+
+    /// [`Self::stop_agent`] with an explicit bound (tests use a short one).
+    async fn stop_agent_within(
+        &self,
+        conversation_id: &str,
+        agent_id: &str,
+        limit: std::time::Duration,
+    ) -> crate::error::Result<bool> {
+        tracing::info!(
+            "[Matrix] stop_agent conv={} agent={}",
+            conversation_id,
+            agent_id
+        );
+        self.require_auth()?;
+
+        let variables = serde_json::json!({
+            "conversationId": conversation_id,
+            "agentId": agent_id,
+        });
+
+        let request = self.execute_gql::<StopAgentData>(STOP_AGENT_QUERY, variables);
+        let data = tokio::time::timeout(limit, request).await.map_err(|_| {
+            crate::error::Error::Timeout(format!(
+                "stop request got no answer within {} ms",
+                limit.as_millis()
+            ))
+        })??;
+        Ok(data.accepted())
+    }
+
     /// Send a system message (configuration update) to an agent.
     /// This sends a regular message prefixed with [SYSTEM] to indicate it's a
     /// configuration change rather than user input.
@@ -956,6 +1044,110 @@ impl MatrixChatClient {
 #[cfg(test)]
 mod tests {
     use super::truncate_body;
+
+    /// Mount a `stopAgentStream` responder on a fresh mock server and return
+    /// an authed client pointed at it.
+    async fn stop_server(
+        resp: wiremock::ResponseTemplate,
+    ) -> (wiremock::MockServer, super::MatrixChatClient) {
+        use wiremock::matchers::{body_string_contains, method, path};
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(method("POST"))
+            .and(path("/api/v1alpha"))
+            .and(body_string_contains("stopAgentStream"))
+            .respond_with(resp)
+            .mount(&server)
+            .await;
+        let client = super::MatrixChatClient::new(server.uri()).with_auth_token("t");
+        (server, client)
+    }
+
+    fn gql(body: serde_json::Value) -> wiremock::ResponseTemplate {
+        wiremock::ResponseTemplate::new(200).set_body_json(body)
+    }
+
+    #[tokio::test]
+    async fn stop_agent_true_is_an_accepted_stop() {
+        let (_s, c) =
+            stop_server(gql(serde_json::json!({"data": {"stopAgentStream": true}}))).await;
+        assert!(c.stop_agent("conv", "agent").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn stop_agent_false_is_nothing_in_flight() {
+        let (_s, c) =
+            stop_server(gql(serde_json::json!({"data": {"stopAgentStream": false}}))).await;
+        assert!(!c.stop_agent("conv", "agent").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn stop_agent_null_or_absent_field_is_never_an_accepted_stop() {
+        // A server that answers without a usable value must read as "nothing
+        // was stopped" — never as an accepted stop (guards `unwrap_or(false)`).
+        let (_s, c) =
+            stop_server(gql(serde_json::json!({"data": {"stopAgentStream": null}}))).await;
+        assert!(!c.stop_agent("conv", "agent").await.unwrap());
+        let (_s, c) = stop_server(gql(serde_json::json!({"data": {}}))).await;
+        assert!(!c.stop_agent("conv", "agent").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn stop_agent_graphql_errors_and_non_2xx_are_err() {
+        // A server that answered but rejected the stop is still an `Err`.
+        let (_s, c) = stop_server(gql(serde_json::json!({
+            "data": null,
+            "errors": [{"message": "Cannot query field \"stopAgentStream\""}]
+        })))
+        .await;
+        assert!(c.stop_agent("conv", "agent").await.is_err());
+        let (_s, c) = stop_server(wiremock::ResponseTemplate::new(502)).await;
+        assert!(c.stop_agent("conv", "agent").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn stop_agent_hung_request_times_out_as_err() {
+        // A server that never answers in time must resolve to Err::Timeout, so
+        // the UI's pending stop always settles.
+        let (_s, c) = stop_server(
+            gql(serde_json::json!({"data": {"stopAgentStream": true}}))
+                .set_delay(std::time::Duration::from_secs(30)),
+        )
+        .await;
+        let started = std::time::Instant::now();
+        let out = c
+            .stop_agent_within("conv", "agent", std::time::Duration::from_millis(200))
+            .await;
+        assert!(
+            matches!(out, Err(crate::error::Error::Timeout(_))),
+            "expected a timeout Err, got {out:?}"
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    }
+
+    #[test]
+    fn stop_agent_timeout_is_bounded() {
+        // The production bound must exist and stay sane: long enough for
+        // matrix's ~5 s :stop_pending answer, short enough to give Stop back.
+        assert!(super::STOP_AGENT_TIMEOUT >= std::time::Duration::from_secs(6));
+        assert!(super::STOP_AGENT_TIMEOUT <= std::time::Duration::from_secs(30));
+    }
+
+    #[test]
+    fn stop_agent_data_decodes_honest_boolean() {
+        let true_case: super::StopAgentData =
+            serde_json::from_value(serde_json::json!({ "stopAgentStream": true })).unwrap();
+        assert_eq!(true_case.stop_agent_stream, Some(true));
+
+        let false_case: super::StopAgentData =
+            serde_json::from_value(serde_json::json!({ "stopAgentStream": false })).unwrap();
+        assert_eq!(false_case.stop_agent_stream, Some(false));
+
+        // A server that answers without the field must read as "nothing was
+        // stopped", never as a confirmed halt (StopAgentData::stop_agent_stream
+        // is Option<bool>; callers apply unwrap_or(false)).
+        let absent: super::StopAgentData = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(absent.stop_agent_stream, None);
+    }
 
     #[test]
     fn returns_short_body_unchanged() {

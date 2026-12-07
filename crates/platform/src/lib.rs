@@ -65,6 +65,39 @@ pub fn is_sandbox_enabled() -> bool {
 #[cfg(not(feature = "desktop"))]
 pub fn set_use_sandbox(_use_sandbox: bool) {}
 
+/// Name of the sandbox backend that confines tool commands to their own
+/// workspace right now, or `None` when commands can reach the host disk.
+/// See `desktop::sandbox::workspace_confining_backend`.
+#[cfg(feature = "desktop")]
+pub fn workspace_confining_sandbox() -> Option<String> {
+    desktop::sandbox::workspace_confining_backend().map(|backend| backend.to_string())
+}
+
+/// Non-desktop targets have no command sandbox, so nothing confines commands.
+#[cfg(not(feature = "desktop"))]
+pub fn workspace_confining_sandbox() -> Option<String> {
+    None
+}
+
+/// Set the command sandbox up now (initialize its backend and, for bwrap and
+/// proot, provision the rootfs) instead of on the first tool call. Returns the
+/// backend's name once it is verified usable, after which
+/// [`workspace_confining_sandbox`] reports it. See
+/// `desktop::sandbox::warm_up`.
+#[cfg(feature = "desktop")]
+pub async fn warm_sandbox() -> Result<String, String> {
+    desktop::sandbox::warm_up()
+        .await
+        .map(|backend| backend.to_string())
+        .map_err(|e| e.to_string())
+}
+
+/// Non-desktop targets have no command sandbox to set up.
+#[cfg(not(feature = "desktop"))]
+pub async fn warm_sandbox() -> Result<String, String> {
+    Err("this platform has no command sandbox".to_string())
+}
+
 /// Whether a command-sandbox backend is usable. Desktop probes real backends
 /// (bwrap/proot/docker/WSL); non-desktop targets have no host command sandbox,
 /// so report unavailable. Lets cross-target UI code (e.g. `WorkspaceApp`) call

@@ -36,6 +36,12 @@ pub enum SandboxError {
     #[error("WSL distro error: {0}")]
     WslDistroError(String),
 
+    /// The environment is set up, but a command run through it failed, so the
+    /// sandbox cannot run tool commands (and Pick does not claim engagement
+    /// isolation for it).
+    #[error("Sandbox cannot run commands: {0}")]
+    NotVerified(String),
+
     /// The sandbox manager's mutable state lock was poisoned by a panic in
     /// another thread. Currently unreachable (no critical section panics);
     /// surfaced instead of `unwrap()`ing so one thread's panic cannot take
@@ -67,6 +73,19 @@ impl std::fmt::Display for SandboxBackend {
             SandboxBackend::Proot => write!(f, "proot"),
             SandboxBackend::Wsl => write!(f, "wsl"),
             SandboxBackend::Docker => write!(f, "docker"),
+        }
+    }
+}
+
+impl SandboxBackend {
+    /// Whether this backend confines a command to its own workspace, so one
+    /// engagement's commands cannot read another's files. Bwrap, proot and
+    /// Docker bind only the workspace at `/workspace`; WSL mounts the Windows
+    /// drives at `/mnt/c`, so the host disk stays visible.
+    pub fn confines_workspace(self) -> bool {
+        match self {
+            SandboxBackend::Bwrap | SandboxBackend::Proot | SandboxBackend::Docker => true,
+            SandboxBackend::Wsl => false,
         }
     }
 }
@@ -184,5 +203,21 @@ fn default_data_dir() -> PathBuf {
     } else {
         // Last resort
         PathBuf::from("/tmp/pentest-sandbox")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Engagement isolation (pick#513) is advertised only on a backend that
+    /// hides the host disk. Counting WSL as confining, or dropping any of the
+    /// workspace-only backends, turns this red.
+    #[test]
+    fn only_workspace_only_backends_confine_commands() {
+        assert!(SandboxBackend::Bwrap.confines_workspace());
+        assert!(SandboxBackend::Proot.confines_workspace());
+        assert!(SandboxBackend::Docker.confines_workspace());
+        assert!(!SandboxBackend::Wsl.confines_workspace());
     }
 }

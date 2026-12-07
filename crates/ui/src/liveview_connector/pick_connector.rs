@@ -61,9 +61,276 @@ pub(crate) struct PickConnector {
     /// Enforced in [`PickConnector::execute_with_context`]; reset on
     /// `begin_scan`. Defaults to the configured aggression level's envelope.
     pub budget: pentest_core::budget::SessionBudget,
+    /// Pick's own limit on concurrent tool calls (pick#513). Matrix schedules
+    /// against the advertised value; this is the backstop when it does not.
+    pub call_slots: CallSlots,
+    /// Reports the sandbox backend confining tool commands, if any. A field so
+    /// tests can fix it; production uses `pentest_platform::workspace_confining_sandbox`.
+    pub sandbox_probe: fn() -> Option<String>,
+    /// What the last registration said about isolation, and the wake-up for
+    /// the watcher that re-registers when the sandbox state moves away from it.
+    pub isolation: IsolationAdvert,
+}
+
+/// What the last registration advertised about engagement isolation.
+/// `metadata()` writes it each time the SDK builds a registration, so it always
+/// matches what Matrix was last told.
+#[derive(Default)]
+pub(crate) struct IsolationAdvert {
+    advertised: std::sync::atomic::AtomicBool,
+    /// Woken when a tool call finds the advertised state stale, so the watcher
+    /// re-registers at once instead of at its next tick.
+    stale: tokio::sync::Notify,
+}
+
+/// How often the watcher compares the sandbox state with what was advertised.
+/// The probe is two atomic loads, so this is cheap; it bounds how long the
+/// sandbox can come up before Pick advertises isolation again. Losing
+/// isolation does not wait for it: tool calls check on every call.
+pub(crate) const ISOLATION_RECHECK_INTERVAL: std::time::Duration =
+    std::time::Duration::from_secs(5);
+
+/// Outcome of one [`PickConnector::refresh_isolation_with`] pass.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum IsolationRefresh {
+    /// The advertised state matches the sandbox; nothing was sent.
+    Current,
+    /// The state moved and a registration with fresh metadata was sent.
+    Reregistered,
+    /// The state moved but nothing could be sent (no stream or no JWT yet, or
+    /// the send failed); the next registration carries the fresh state.
+    Deferred,
+}
+
+/// Registration metadata key: this Pick keeps evidence per engagement, so
+/// Matrix may let it serve several engagements at once (Shared mode).
+pub(crate) const ENGAGEMENT_ISOLATION_METADATA_KEY: &str = "engagement_isolation";
+/// Version of the isolation contract this Pick implements.
+pub(crate) const ENGAGEMENT_ISOLATION_VERSION: &str = "v1";
+/// Registration metadata key carrying [`CallSlots::limit`].
+pub(crate) const MAX_CONCURRENT_TOOLS_METADATA_KEY: &str = "max_concurrent_tools";
+/// Stable `error_code` on a refused call, so Matrix requeues it instead of
+/// recording a tool failure.
+pub(crate) const BUSY_ERROR_CODE: &str = "pick_busy";
+
+/// Operator override for [`CallSlots`]; it can only lower the default.
+const MAX_CONCURRENT_TOOLS_ENV: &str = "PICK_MAX_CONCURRENT_TOOLS";
+/// The highest aggression level's specialist cap, so Pick never throttles its
+/// own most aggressive mode.
+const DEFAULT_MAX_CONCURRENT_TOOLS: usize = 16;
+
+/// SDK request permits kept free above Pick's tool limit. The SDK takes a
+/// permit for every request before handing it to Pick, including LiveView app
+/// proxy requests (page and asset loads, which a browser fans out several at a
+/// time per open tab) and the extra tool calls Pick refuses as `pick_busy`.
+/// None of those take a Pick call slot, so without room for them a burst of app
+/// traffic while every slot is busy would park the next tool call inside the
+/// SDK. 64 covers about ten open tabs loading at once.
+const SDK_APP_REQUEST_HEADROOM: usize = 64;
+
+/// Lowest SDK request limit Pick sets: the SDK default (1000) Pick ran with
+/// before it set the value itself, so setting it explicitly changes nothing in
+/// today's behaviour. The headroom term above is what keeps the invariant if
+/// the tool limit is ever raised past it.
+const SDK_MIN_CONCURRENT_REQUESTS: usize = 1000;
+
+/// The strike48-connector SDK's `max_concurrent_requests` for a Pick whose
+/// tool limit is `tool_limit` (strikekit-multi-pick task 5.9). It must stay
+/// above the tool limit: the SDK waits for a permit before Pick sees the call,
+/// so a smaller SDK limit would make calls wait inside the SDK, Pick would
+/// never answer `pick_busy`, and the wait would use up Matrix's tool timeout.
+pub(crate) fn sdk_max_concurrent_requests(tool_limit: usize) -> usize {
+    tool_limit
+        .saturating_add(SDK_APP_REQUEST_HEADROOM)
+        .max(SDK_MIN_CONCURRENT_REQUESTS)
+}
+
+/// Set the SDK request limit from Pick's effective tool limit. Called on the
+/// SDK config before the runner is built, which sizes its semaphore once.
+pub(crate) fn apply_sdk_request_limit(
+    sdk_config: &mut strike48_connector::ConnectorConfig,
+    call_slots: &CallSlots,
+) {
+    sdk_config.max_concurrent_requests = sdk_max_concurrent_requests(call_slots.limit());
+}
+
+/// A fixed pool of tool-call slots. A call takes one before anything starts
+/// and refuses at once when none is free; the slot returns when the call ends.
+#[derive(Clone)]
+pub(crate) struct CallSlots {
+    limit: usize,
+    semaphore: Arc<tokio::sync::Semaphore>,
+}
+
+impl CallSlots {
+    pub(crate) fn new(limit: usize) -> Self {
+        let limit = limit.max(1);
+        Self {
+            limit,
+            semaphore: Arc::new(tokio::sync::Semaphore::new(limit)),
+        }
+    }
+
+    /// The default, lowered by `PICK_MAX_CONCURRENT_TOOLS` when set to a
+    /// smaller positive integer.
+    pub(crate) fn from_env() -> Self {
+        let requested = std::env::var(MAX_CONCURRENT_TOOLS_ENV)
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok());
+        Self::new(Self::resolve_limit(requested))
+    }
+
+    fn resolve_limit(requested: Option<usize>) -> usize {
+        match requested {
+            Some(n) if n >= 1 => n.min(DEFAULT_MAX_CONCURRENT_TOOLS),
+            _ => DEFAULT_MAX_CONCURRENT_TOOLS,
+        }
+    }
+
+    pub(crate) fn limit(&self) -> usize {
+        self.limit
+    }
+
+    fn try_take(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.semaphore.clone().try_acquire_owned().ok()
+    }
 }
 
 impl PickConnector {
+    /// Why this Pick cannot keep engagements apart, or `None` when it can.
+    /// Matrix runs several engagements on a Pick (Shared mode) only if it
+    /// advertises isolation, so every check fails closed.
+    fn isolation_blocker(&self) -> Option<&'static str> {
+        // Test identities come from one operator file per Pick and serve every
+        // engagement on it; per-engagement provisioning waits on pick#312.
+        if !self.identities.is_empty() {
+            return Some("test identities are loaded Pick-wide");
+        }
+        // Evidence is scoped per engagement (#616), but a command running on
+        // the host, or under WSL with the Windows drives mounted, can still
+        // read another engagement's files.
+        if (self.sandbox_probe)().is_none() {
+            return Some("tool commands are not confined to their workspace by a sandbox");
+        }
+        None
+    }
+
+    /// Why this Pick must stop claiming isolation it advertised, or `None`.
+    /// `Some` only when the last registration advertised isolation and a
+    /// blocker has appeared since (the sandbox was turned off or became
+    /// unavailable), so Matrix may still treat this Pick as Shared.
+    fn isolation_lost(&self) -> Option<&'static str> {
+        if !self
+            .isolation
+            .advertised
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return None;
+        }
+        self.isolation_blocker()
+    }
+
+    /// Whether the sandbox state no longer matches what was advertised, in
+    /// either direction.
+    fn isolation_stale(&self) -> bool {
+        self.isolation
+            .advertised
+            .load(std::sync::atomic::Ordering::SeqCst)
+            != self.isolation_blocker().is_none()
+    }
+
+    /// Re-register when the advertised isolation is stale, so Matrix sees the
+    /// current state: a Pick whose sandbox was turned off stops claiming
+    /// isolation (and Matrix treats it as Exclusive for new work), and one
+    /// whose sandbox came up starts claiming it. `reregister` sends the
+    /// registration; it is a parameter so tests can stand in for the runner.
+    pub(crate) async fn refresh_isolation_with<F, Fut>(&self, reregister: F) -> IsolationRefresh
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<bool, String>>,
+    {
+        if !self.isolation_stale() {
+            return IsolationRefresh::Current;
+        }
+        let reason = self.isolation_blocker();
+        tracing::info!(
+            isolated = reason.is_none(),
+            reason = reason.unwrap_or(""),
+            "sandbox state changed since registration; re-registering engagement isolation"
+        );
+        match reregister().await {
+            Ok(true) => IsolationRefresh::Reregistered,
+            Ok(false) => IsolationRefresh::Deferred,
+            Err(e) => {
+                tracing::warn!(
+                    error = e.as_str(),
+                    "re-registration failed; the SDK reconnects and registers again"
+                );
+                IsolationRefresh::Deferred
+            }
+        }
+    }
+
+    /// [`Self::refresh_isolation_with`] against the live runner.
+    pub(crate) async fn refresh_isolation(&self) -> IsolationRefresh {
+        let runner = self.runner.read().await.clone();
+        self.refresh_isolation_with(|| async move {
+            match runner {
+                Some(runner) => runner.reregister().await.map_err(|e| e.to_string()),
+                None => Ok(false),
+            }
+        })
+        .await
+    }
+
+    /// Keep the advertised isolation in step with the sandbox until
+    /// `shutdown` is set: check every [`ISOLATION_RECHECK_INTERVAL`], or at
+    /// once when a tool call finds it stale.
+    pub(crate) fn spawn_isolation_watcher(
+        connector: Arc<Self>,
+        shutdown: Arc<std::sync::atomic::AtomicBool>,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            while !shutdown.load(std::sync::atomic::Ordering::SeqCst) {
+                tokio::select! {
+                    _ = tokio::time::sleep(ISOLATION_RECHECK_INTERVAL) => {}
+                    _ = connector.isolation.stale.notified() => {}
+                }
+                if shutdown.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
+                connector.refresh_isolation().await;
+            }
+        })
+    }
+
+    /// When the sandbox is on, set it up in the background (download and
+    /// provision the rootfs) and wake the isolation watcher when that ends, so
+    /// Pick advertises engagement isolation as soon as the sandbox is verified
+    /// usable. A sandbox that cannot be set up is logged as an error at start;
+    /// Pick then keeps withholding isolation, and tool calls fail closed.
+    pub(crate) fn spawn_sandbox_warm_up(
+        connector: Arc<Self>,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        if !pentest_platform::is_sandbox_enabled() {
+            return None;
+        }
+        Some(tokio::spawn(async move {
+            tracing::info!("sandbox is on; setting it up before advertising engagement isolation");
+            match pentest_platform::warm_sandbox().await {
+                Ok(backend) => tracing::info!(
+                    backend = backend.as_str(),
+                    "sandbox ready; tool commands are confined to their workspace"
+                ),
+                Err(e) => tracing::error!(
+                    error = e.as_str(),
+                    "sandbox is on but cannot run commands: Pick does not advertise engagement isolation, and sandboxed tool calls fail until this is fixed"
+                ),
+            }
+            connector.isolation.stale.notify_one();
+        }))
+    }
+
     /// Proxy an app request to the local LiveView server over IPC.
     async fn proxy_to_liveview(&self, request: &AppPageRequest) -> AppPageResponse {
         let path = &request.path;
@@ -108,8 +375,13 @@ impl PickConnector {
         self.matrix_api_url.clone()
     }
 
-    /// Emit a ConnectorEvent
+    /// Emit a ConnectorEvent, writing its line to the shared Logs buffer the
+    /// same way `LiveViewConnector::send_event` does. Real tool calls arrive
+    /// here, so without it they never reached the LiveView Logs page.
     fn send_event(&self, event: ConnectorEvent) {
+        if let Some(line) = event.terminal_line() {
+            pentest_core::ui_log::emit(line);
+        }
         let _ = self.event_tx.send(event);
     }
 }
@@ -157,6 +429,29 @@ impl BaseConnector for PickConnector {
         let mut metadata = HashMap::new();
         metadata.insert("app_manifest".to_string(), manifest_json);
         metadata.insert("timeout_ms".to_string(), "300000".to_string());
+        // Recorded with the value, so the watcher and the tool-call guard know
+        // what Matrix was last told (the SDK calls this to build every
+        // registration, including a re-registration).
+        let blocker = self.isolation_blocker();
+        self.isolation
+            .advertised
+            .store(blocker.is_none(), std::sync::atomic::Ordering::SeqCst);
+        match blocker {
+            None => {
+                metadata.insert(
+                    ENGAGEMENT_ISOLATION_METADATA_KEY.to_string(),
+                    ENGAGEMENT_ISOLATION_VERSION.to_string(),
+                );
+            }
+            Some(reason) => tracing::info!(
+                reason,
+                "not advertising engagement isolation, so Matrix keeps this Pick Exclusive"
+            ),
+        }
+        metadata.insert(
+            MAX_CONCURRENT_TOOLS_METADATA_KEY.to_string(),
+            self.call_slots.limit().to_string(),
+        );
 
         // Advertise only tools supported on this host (platform + desktop OS)
         // so a Linux-only tool never appears in the tool list on Windows. See #183.
@@ -278,6 +573,49 @@ impl BaseConnector for PickConnector {
                         .cloned()
                         .unwrap_or(request.clone());
 
+                    // --- Isolation advertised but lost since registration ---
+                    // Matrix may still run several engagements here (Shared)
+                    // until the re-registration lands, and with the sandbox off
+                    // a command can read another engagement's files. Refuse
+                    // with the busy code so Matrix requeues the call instead of
+                    // failing it, and wake the watcher to re-register now;
+                    // once Matrix has the new registration the call goes
+                    // through as Exclusive work.
+                    if let Some(reason) = self.isolation_lost() {
+                        self.isolation.stale.notify_one();
+                        tracing::warn!(
+                            tool = tool_name.as_str(),
+                            reason,
+                            "isolation was advertised but is no longer in place; refusing call until re-registered"
+                        );
+                        return Ok(serde_json::json!({
+                            "success": false,
+                            "error_code": BUSY_ERROR_CODE,
+                            "error": format!(
+                                "Pick stopped isolating engagements ({reason}) and is re-registering without the isolation capability; retry shortly"
+                            )
+                        }));
+                    }
+
+                    // --- Pick's own concurrency limit (pick#513) ---
+                    // Checked first so a refused call starts nothing and spends no
+                    // budget. The slot is held until this call returns.
+                    let Some(_slot) = self.call_slots.try_take() else {
+                        let limit = self.call_slots.limit();
+                        tracing::warn!(
+                            tool = tool_name.as_str(),
+                            limit,
+                            "at the concurrent tool-call limit; refusing call as busy"
+                        );
+                        return Ok(serde_json::json!({
+                            "success": false,
+                            "error_code": BUSY_ERROR_CODE,
+                            "error": format!(
+                                "Pick is busy: all {limit} tool-call slots are in use; retry later"
+                            )
+                        }));
+                    };
+
                     // --- Session budget check (agent hardening C3) ---
                     match self.budget.check().await {
                         pentest_core::budget::BudgetCheck::Exhausted => {
@@ -352,6 +690,38 @@ impl BaseConnector for PickConnector {
                     // (pick#162). Loaded once at construction; cloned per call.
                     ctx = ctx.with_identities((*self.identities).clone());
 
+                    // Evidence from this call belongs to its engagement (pick#513):
+                    // one Pick can serve several engagements, so the scan-start
+                    // clear and the post-run drain below act on this scope only.
+                    let evidence_scope = pentest_core::evidence::EvidenceScope::from_engagement_id(
+                        tools::extract_engagement_id_pub(context).as_deref(),
+                    );
+                    ctx = ctx.with_evidence_scope(evidence_scope.clone());
+
+                    // An engagement's files live in its own directory under the
+                    // workspace (pick#513), so its tools never read, list or upload
+                    // another engagement's files; the sandboxes mount only this
+                    // directory. An id that is not a safe directory name is refused
+                    // before anything touches the filesystem.
+                    if let Some(base) = &self.workspace_path {
+                        match scoped_workspace(&evidence_scope, base).await {
+                            Ok(dir) => ctx = ctx.with_workspace(dir),
+                            Err(e) => {
+                                let error = e.to_string();
+                                tracing::warn!(
+                                    tool = tool_name.as_str(),
+                                    error = error.as_str(),
+                                    "refusing tool call: no workspace for its engagement"
+                                );
+                                self.send_event(ConnectorEvent::ToolFailed {
+                                    tool_name: tool_name.clone(),
+                                    error: error.clone(),
+                                });
+                                return Ok(serde_json::json!({ "success": false, "error": error }));
+                            }
+                        }
+                    }
+
                     // Create Matrix client if API URL is available
                     let api_url = self.derive_matrix_api_url();
                     if !api_url.is_empty() {
@@ -402,23 +772,24 @@ impl BaseConnector for PickConnector {
                         self.budget.record(result.made_progress()).await;
                     }
 
-                    // A successful `begin_scan` marks the start of a fresh
-                    // engagement. Clear any evidence left over from a previous scan
-                    // so it cannot bleed into this report (pick#172). `begin_scan`
-                    // itself produces no findings, so nothing is lost by clearing
-                    // here rather than draining first.
+                    // A successful `begin_scan` marks the start of a fresh scan for
+                    // this call's engagement. Clear that engagement's evidence left
+                    // over from its previous scan so it cannot bleed into this
+                    // report (pick#172); other engagements' evidence is untouched
+                    // (pick#513). `begin_scan` itself produces no findings, so
+                    // nothing is lost by clearing here rather than draining first.
                     if tool_name == "begin_scan" && result.success {
-                        crate::session::clear_evidence();
-                        tracing::debug!("begin_scan: cleared evidence graph for new engagement");
+                        crate::session::start_scan_evidence(&evidence_scope);
+                        tracing::debug!("begin_scan: cleared evidence graph for this engagement");
                     }
 
                     // Bridge tool-produced evidence into the report graph (pick#172).
-                    // Tools push findings into the process-global PENDING_EVIDENCE
-                    // buffer as a side effect of execution; if we don't drain them
+                    // Tools push findings into PENDING_EVIDENCE under this call's
+                    // scope as a side effect of execution; if we don't drain them
                     // here they never reach `gate_for_report` and the report comes
                     // out empty. This is the single production drain point shared by
                     // both the headless and desktop connectors.
-                    let forwarded = crate::session::drain_tool_evidence_into_graph();
+                    let forwarded = crate::session::drain_tool_evidence_into_graph(&evidence_scope);
                     if forwarded > 0 {
                         tracing::debug!(
                             tool = tool_name.as_str(),
@@ -436,7 +807,9 @@ impl BaseConnector for PickConnector {
                                     context.get("session_token").cloned().unwrap_or_default();
                                 let artifacts =
                                     result.data.get("artifacts").cloned().unwrap_or_default();
-                                let ws_path = self
+                                // The call's own workspace, which is the
+                                // engagement's directory (pick#513).
+                                let ws_path = ctx
                                     .workspace_path
                                     .as_ref()
                                     .map(|p| p.to_string_lossy().to_string())
@@ -744,6 +1117,19 @@ impl BaseConnector for PickConnector {
     }
 }
 
+/// The workspace directory for a call in `scope`, created when it is an
+/// engagement's and does not exist yet (pick#513). `Default` is `base`.
+async fn scoped_workspace(
+    scope: &pentest_core::evidence::EvidenceScope,
+    base: &std::path::Path,
+) -> pentest_core::error::Result<PathBuf> {
+    let dir = scope.workspace_dir(base)?;
+    if dir != base {
+        tokio::fs::create_dir_all(&dir).await?;
+    }
+    Ok(dir)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -752,6 +1138,25 @@ mod tests {
 
     // Build a PickConnector backed by the real tool registry so `capabilities()`
     // exercises the exact production schema-emission path.
+    /// Probe stubs, so metadata tests do not depend on the process-wide
+    /// sandbox state that other tests toggle with `set_use_sandbox`.
+    fn confined_by_bwrap() -> Option<String> {
+        Some("bwrap".to_string())
+    }
+
+    fn unconfined() -> Option<String> {
+        None
+    }
+
+    /// With the sandbox off (saved Native, `DISABLE_SANDBOX`), connecting
+    /// does not set the sandbox up: no rootfs, distro or image at boot.
+    #[tokio::test]
+    async fn no_sandbox_warm_up_when_the_sandbox_is_off() {
+        pentest_platform::set_use_sandbox(false);
+        let connector = Arc::new(test_connector());
+        assert!(PickConnector::spawn_sandbox_warm_up(connector).is_none());
+    }
+
     fn test_connector() -> PickConnector {
         let (event_tx, _event_rx) = broadcast::channel(16);
         PickConnector {
@@ -768,7 +1173,60 @@ mod tests {
             matrix_api_url: String::new(),
             identities: Arc::new(pentest_core::identity::IdentityStore::new()),
             budget: pentest_core::budget::SessionBudget::default(),
+            call_slots: CallSlots::new(DEFAULT_MAX_CONCURRENT_TOOLS),
+            sandbox_probe: confined_by_bwrap,
+            isolation: IsolationAdvert::default(),
         }
+    }
+
+    /// Lines in the global Logs buffer that mention `needle`. Tests share the
+    /// buffer, so each one looks only for its own unique tool name.
+    fn logs_mentioning(needle: &str) -> Vec<pentest_core::terminal::TerminalLine> {
+        pentest_core::ui_log::global()
+            .since(0)
+            .0
+            .into_iter()
+            .filter(|l| l.message.contains(needle))
+            .collect()
+    }
+
+    /// Real tool calls go through `PickConnector::send_event`. Each must reach
+    /// the shared Logs buffer exactly once with the subscriber's UI layer
+    /// installed: once, not zero (it used to skip the buffer) and not twice
+    /// (the layer would re-add the emitted error if it did not skip it).
+    #[test]
+    fn send_event_writes_tool_events_to_the_logs_buffer_once() {
+        use tracing_subscriber::prelude::*;
+        let connector = test_connector();
+        let mut rx = connector.event_tx.subscribe();
+        let subscriber = tracing_subscriber::registry().with(pentest_core::ui_log::layer());
+        tracing::subscriber::with_default(subscriber, || {
+            connector.send_event(ConnectorEvent::ToolStarted {
+                tool_name: "slice5b_probe_tool".into(),
+                params: json!({"target": "10.0.0.1"}),
+            });
+            connector.send_event(ConnectorEvent::ToolFailed {
+                tool_name: "slice5b_probe_tool".into(),
+                error: "boom".into(),
+            });
+        });
+
+        let lines = logs_mentioning("slice5b_probe_tool");
+        let messages: Vec<&str> = lines.iter().map(|l| l.message.as_str()).collect();
+        assert_eq!(
+            messages,
+            vec![
+                "[tool] slice5b_probe_tool started",
+                "[tool] slice5b_probe_tool failed"
+            ]
+        );
+        assert!(lines[0].details.as_deref().unwrap().contains("10.0.0.1"));
+        assert_eq!(lines[1].details.as_deref(), Some("boom"));
+        // The event still reaches the app's own subscribers.
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ConnectorEvent::ToolStarted { .. })
+        ));
     }
 
     /// Regression guard for #386: `BaseConnector::connector_type()` — which
@@ -840,6 +1298,16 @@ mod tests {
     /// `sanitize_agent_result` call in `execute_with_context` turns this red.
     #[tokio::test]
     async fn execute_with_context_sanitizes_tool_output() {
+        // A real tool run pushes evidence into the process-global
+        // PENDING_EVIDENCE/EVIDENCE_GRAPH as a side effect — take the shared
+        // evidence test lock (session::EVIDENCE_TEST_LOCK) so this test cannot
+        // race the session::tests drains, and clear any residue first so the
+        // Default scope starts deterministic.
+        let _evidence_guard = crate::session::evidence_test_lock();
+        let _default_scope = pentest_core::evidence::EvidenceScope::from_engagement_id(None);
+        crate::session::drain_tool_evidence_into_graph(&_default_scope);
+        crate::session::start_scan_evidence(&_default_scope);
+
         // Direct host execution — the sandbox rootfs isn't present on CI.
         pentest_platform::set_use_sandbox(false);
 
@@ -887,6 +1355,16 @@ mod tests {
     /// `sanitize_agent_result` call in `execute_with_context` turns this red.
     #[tokio::test]
     async fn execute_with_context_scrubs_reflected_credential_from_stdout() {
+        // A real tool run pushes evidence into the process-global
+        // PENDING_EVIDENCE/EVIDENCE_GRAPH as a side effect — take the shared
+        // evidence test lock (session::EVIDENCE_TEST_LOCK) so this test cannot
+        // race the session::tests drains, and clear any residue first so the
+        // Default scope starts deterministic.
+        let _evidence_guard = crate::session::evidence_test_lock();
+        let _default_scope = pentest_core::evidence::EvidenceScope::from_engagement_id(None);
+        crate::session::drain_tool_evidence_into_graph(&_default_scope);
+        crate::session::start_scan_evidence(&_default_scope);
+
         // Direct host execution — the sandbox rootfs isn't present on CI.
         pentest_platform::set_use_sandbox(false);
 
@@ -924,6 +1402,16 @@ mod tests {
     /// no `_sanitization` marker, real evidence unmangled.
     #[tokio::test]
     async fn execute_with_context_passes_benign_output_through() {
+        // A real tool run pushes evidence into the process-global
+        // PENDING_EVIDENCE/EVIDENCE_GRAPH as a side effect — take the shared
+        // evidence test lock (session::EVIDENCE_TEST_LOCK) so this test cannot
+        // race the session::tests drains, and clear any residue first so the
+        // Default scope starts deterministic.
+        let _evidence_guard = crate::session::evidence_test_lock();
+        let _default_scope = pentest_core::evidence::EvidenceScope::from_engagement_id(None);
+        crate::session::drain_tool_evidence_into_graph(&_default_scope);
+        crate::session::start_scan_evidence(&_default_scope);
+
         pentest_platform::set_use_sandbox(false);
 
         let connector = test_connector();
@@ -958,6 +1446,16 @@ mod tests {
     /// `execute_with_context` turns this red.
     #[tokio::test]
     async fn execute_with_context_refuses_once_budget_exhausted() {
+        // A real tool run pushes evidence into the process-global
+        // PENDING_EVIDENCE/EVIDENCE_GRAPH as a side effect — take the shared
+        // evidence test lock (session::EVIDENCE_TEST_LOCK) so this test cannot
+        // race the session::tests drains, and clear any residue first so the
+        // Default scope starts deterministic.
+        let _evidence_guard = crate::session::evidence_test_lock();
+        let _default_scope = pentest_core::evidence::EvidenceScope::from_engagement_id(None);
+        crate::session::drain_tool_evidence_into_graph(&_default_scope);
+        crate::session::start_scan_evidence(&_default_scope);
+
         pentest_platform::set_use_sandbox(false);
 
         let mut connector = test_connector();
@@ -1012,6 +1510,16 @@ mod tests {
     /// `.instrument(span)` from the hop turns this red.
     #[tokio::test]
     async fn liveview_hop_lines_carry_correlation_ids() {
+        // A real tool run pushes evidence into the process-global
+        // PENDING_EVIDENCE/EVIDENCE_GRAPH as a side effect — take the shared
+        // evidence test lock (session::EVIDENCE_TEST_LOCK) so this test cannot
+        // race the session::tests drains, and clear any residue first so the
+        // Default scope starts deterministic.
+        let _evidence_guard = crate::session::evidence_test_lock();
+        let _default_scope = pentest_core::evidence::EvidenceScope::from_engagement_id(None);
+        crate::session::drain_tool_evidence_into_graph(&_default_scope);
+        crate::session::start_scan_evidence(&_default_scope);
+
         use std::io::Write;
         use std::sync::Mutex;
         use tracing_subscriber::fmt::MakeWriter;
@@ -1146,6 +1654,418 @@ mod tests {
         assert!(!output.contains("secret-token-value"), "{output}");
     }
 
+    /// Counts its starts and parks until released, so a test can hold a slot.
+    struct BlockingTool {
+        starts: Arc<std::sync::atomic::AtomicUsize>,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl pentest_core::tools::PentestTool for BlockingTool {
+        fn name(&self) -> &str {
+            "blocking_tool"
+        }
+        fn description(&self) -> &str {
+            "A tool that waits until the test releases it"
+        }
+        fn schema(&self) -> pentest_core::tools::ToolSchema {
+            pentest_core::tools::ToolSchema::new("blocking_tool", "Waits until released")
+        }
+        async fn execute(
+            &self,
+            _params: Value,
+            _ctx: &pentest_core::tools::ToolContext,
+        ) -> pentest_core::error::Result<pentest_core::tools::ToolResult> {
+            self.starts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.entered.notify_one();
+            self.release.notified().await;
+            Ok(pentest_core::tools::ToolResult::success(
+                json!({"done": true}),
+            ))
+        }
+    }
+
+    /// Matrix gates Shared mode on the isolation flag and sizes its scheduler
+    /// from the advertised limit (pick#513, spec 6.3), so both must be in the
+    /// registration metadata. Dropping either insert in `metadata()` turns this red.
+    #[test]
+    fn metadata_advertises_isolation_and_call_limit() {
+        let mut connector = test_connector();
+        connector.call_slots = CallSlots::new(3);
+        let metadata = connector.metadata();
+        assert_eq!(
+            metadata
+                .get(ENGAGEMENT_ISOLATION_METADATA_KEY)
+                .map(String::as_str),
+            Some(ENGAGEMENT_ISOLATION_VERSION)
+        );
+        assert_eq!(
+            metadata
+                .get(MAX_CONCURRENT_TOOLS_METADATA_KEY)
+                .map(String::as_str),
+            Some("3")
+        );
+    }
+
+    /// Identities are loaded once per Pick and shared by every engagement on it
+    /// until pick#312, so a Pick holding any must not claim isolation, or Matrix
+    /// could share one operator's credentials across engagements. Inserting the
+    /// flag unconditionally in `metadata()` turns this red.
+    #[test]
+    fn metadata_withholds_isolation_while_identities_are_loaded() {
+        let mut connector = test_connector();
+        connector.identities = Arc::new(pentest_core::identity::IdentityStore::from_pairs([(
+            "user_a",
+            pentest_core::specialist_spawner::IdentityRole::User,
+            pentest_core::identity::SessionMaterial::new("token"),
+        )]));
+        let metadata = connector.metadata();
+        assert!(
+            !metadata.contains_key(ENGAGEMENT_ISOLATION_METADATA_KEY),
+            "a Pick with Pick-wide identities must not advertise isolation: {metadata:?}"
+        );
+        assert!(
+            metadata.contains_key(MAX_CONCURRENT_TOOLS_METADATA_KEY),
+            "the call limit is advertised either way"
+        );
+    }
+
+    /// Per-engagement evidence does not stop a host command from reading
+    /// another engagement's files, so a Pick whose commands are not confined by
+    /// a sandbox must not claim isolation. Dropping the probe check in
+    /// `isolation_blocker` turns this red.
+    #[test]
+    fn metadata_withholds_isolation_without_a_confining_sandbox() {
+        let mut connector = test_connector();
+        connector.sandbox_probe = unconfined;
+        let metadata = connector.metadata();
+        assert!(
+            !metadata.contains_key(ENGAGEMENT_ISOLATION_METADATA_KEY),
+            "an unconfined Pick must not advertise isolation: {metadata:?}"
+        );
+        assert!(
+            metadata.contains_key(MAX_CONCURRENT_TOOLS_METADATA_KEY),
+            "the call limit is advertised either way"
+        );
+    }
+
+    /// A sandbox probe a test can switch, one static per test so parallel
+    /// tests do not share it.
+    macro_rules! switchable_probe {
+        ($flag:ident, $probe:ident) => {
+            static $flag: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+            fn $probe() -> Option<String> {
+                $flag
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    .then(|| "bwrap".to_string())
+            }
+        };
+    }
+
+    /// Counts stand-in re-registrations; each one rebuilds the registration
+    /// metadata the way the SDK does.
+    async fn refresh_counting(
+        connector: &PickConnector,
+        sent: &std::sync::atomic::AtomicUsize,
+    ) -> IsolationRefresh {
+        connector
+            .refresh_isolation_with(|| async {
+                sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                connector.metadata();
+                Ok(true)
+            })
+            .await
+    }
+
+    async fn call_echo(connector: &PickConnector) -> Value {
+        let ctx: HashMap<String, String> = HashMap::new();
+        connector
+            .execute_with_context(
+                json!({ "tool": "no_such_tool", "parameters": {} }),
+                None,
+                &ctx,
+            )
+            .await
+            .expect("a refusal or tool error is a payload, not a transport error")
+    }
+
+    /// Handoff gap: "the isolation flag is read once at registration; turning
+    /// the sandbox off afterwards leaves the Pick still claiming isolation."
+    /// After the sandbox goes off, tool calls are refused as busy (Matrix
+    /// requeues them) until a re-registration withdraws the capability, and
+    /// the re-registration carries no isolation flag. Removing the
+    /// `isolation_lost` guard, or the `advertised` store in `metadata()`,
+    /// turns this red.
+    #[tokio::test]
+    async fn isolation_is_withdrawn_when_the_sandbox_turns_off_after_registration() {
+        switchable_probe!(SANDBOX_OFF_LATER, sandbox_off_later);
+        // Calls that reach the tool path touch the global evidence graph.
+        let _evidence_guard = crate::session::evidence_test_lock();
+        let mut connector = test_connector();
+        connector.sandbox_probe = sandbox_off_later;
+        let sent = std::sync::atomic::AtomicUsize::new(0);
+
+        let registered = connector.metadata();
+        assert!(registered.contains_key(ENGAGEMENT_ISOLATION_METADATA_KEY));
+        assert_eq!(
+            refresh_counting(&connector, &sent).await,
+            IsolationRefresh::Current
+        );
+        assert_ne!(
+            call_echo(&connector).await["error_code"],
+            json!(BUSY_ERROR_CODE)
+        );
+
+        SANDBOX_OFF_LATER.store(false, std::sync::atomic::Ordering::SeqCst);
+        let refused = call_echo(&connector).await;
+        assert_eq!(refused["success"], json!(false), "{refused}");
+        assert_eq!(refused["error_code"], json!(BUSY_ERROR_CODE), "{refused}");
+
+        assert_eq!(
+            refresh_counting(&connector, &sent).await,
+            IsolationRefresh::Reregistered
+        );
+        assert_eq!(sent.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(
+            !connector
+                .metadata()
+                .contains_key(ENGAGEMENT_ISOLATION_METADATA_KEY),
+            "the re-registration must not claim isolation"
+        );
+        // Matrix now has the withdrawal, so calls run again (as Exclusive work).
+        assert_ne!(
+            call_echo(&connector).await["error_code"],
+            json!(BUSY_ERROR_CODE)
+        );
+        assert_eq!(
+            refresh_counting(&connector, &sent).await,
+            IsolationRefresh::Current
+        );
+        assert_eq!(sent.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// The other direction: a Pick that registered without a sandbox (or
+    /// before the sandbox manager came up) advertises isolation once it is
+    /// in place, and calls are never refused on the way.
+    #[tokio::test]
+    async fn isolation_is_advertised_when_the_sandbox_turns_on_after_registration() {
+        switchable_probe!(SANDBOX_ON_LATER, sandbox_on_later);
+        // Calls that reach the tool path touch the global evidence graph.
+        let _evidence_guard = crate::session::evidence_test_lock();
+        SANDBOX_ON_LATER.store(false, std::sync::atomic::Ordering::SeqCst);
+        let mut connector = test_connector();
+        connector.sandbox_probe = sandbox_on_later;
+        let sent = std::sync::atomic::AtomicUsize::new(0);
+
+        assert!(!connector
+            .metadata()
+            .contains_key(ENGAGEMENT_ISOLATION_METADATA_KEY));
+        assert_eq!(
+            refresh_counting(&connector, &sent).await,
+            IsolationRefresh::Current
+        );
+
+        SANDBOX_ON_LATER.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_ne!(
+            call_echo(&connector).await["error_code"],
+            json!(BUSY_ERROR_CODE),
+            "gaining isolation never refuses work"
+        );
+        assert_eq!(
+            refresh_counting(&connector, &sent).await,
+            IsolationRefresh::Reregistered
+        );
+        assert_eq!(
+            connector
+                .metadata()
+                .get(ENGAGEMENT_ISOLATION_METADATA_KEY)
+                .map(String::as_str),
+            Some(ENGAGEMENT_ISOLATION_VERSION)
+        );
+        assert_eq!(
+            refresh_counting(&connector, &sent).await,
+            IsolationRefresh::Current
+        );
+    }
+
+    /// No stream or no JWT yet: nothing is sent and the advertised state stays
+    /// stale, so the guard keeps refusing until a registration goes out.
+    #[tokio::test]
+    async fn isolation_refresh_defers_without_a_runner() {
+        switchable_probe!(SANDBOX_NO_RUNNER, sandbox_no_runner);
+        // Calls that reach the tool path touch the global evidence graph.
+        let _evidence_guard = crate::session::evidence_test_lock();
+        let mut connector = test_connector();
+        connector.sandbox_probe = sandbox_no_runner;
+        connector.metadata();
+        SANDBOX_NO_RUNNER.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            connector.refresh_isolation().await,
+            IsolationRefresh::Deferred
+        );
+        assert_eq!(
+            call_echo(&connector).await["error_code"],
+            json!(BUSY_ERROR_CODE)
+        );
+    }
+
+    #[test]
+    fn call_limit_override_can_only_lower_the_default() {
+        assert_eq!(CallSlots::resolve_limit(None), DEFAULT_MAX_CONCURRENT_TOOLS);
+        assert_eq!(
+            CallSlots::resolve_limit(Some(0)),
+            DEFAULT_MAX_CONCURRENT_TOOLS
+        );
+        assert_eq!(CallSlots::resolve_limit(Some(4)), 4);
+        assert_eq!(
+            CallSlots::resolve_limit(Some(DEFAULT_MAX_CONCURRENT_TOOLS + 10)),
+            DEFAULT_MAX_CONCURRENT_TOOLS
+        );
+    }
+
+    /// Asserts the task 5.9 invariant on an SDK config built the way
+    /// `connect_and_run` builds it.
+    fn assert_sdk_limit_above_tool_limit(call_slots: &CallSlots) {
+        let mut sdk_config = pentest_core::config::ConnectorConfig::default().to_sdk_config();
+        apply_sdk_request_limit(&mut sdk_config, call_slots);
+        let tool_limit = call_slots.limit();
+        assert!(
+            sdk_config.max_concurrent_requests > tool_limit,
+            "SDK request limit {} must exceed the tool limit {tool_limit}, or calls over \
+             the limit wait inside the SDK instead of getting pick_busy",
+            sdk_config.max_concurrent_requests
+        );
+        assert!(
+            sdk_config.max_concurrent_requests >= tool_limit + SDK_APP_REQUEST_HEADROOM,
+            "SDK request limit {} leaves less than {SDK_APP_REQUEST_HEADROOM} permits for \
+             app requests above the tool limit {tool_limit}",
+            sdk_config.max_concurrent_requests
+        );
+    }
+
+    /// Spec task 5.9 (decision Q19): the SDK request limit stays above Pick's
+    /// tool limit, with app-request headroom, for the default and for every
+    /// value `PICK_MAX_CONCURRENT_TOOLS` can resolve to.
+    #[test]
+    fn sdk_request_limit_stays_above_the_tool_limit() {
+        assert_sdk_limit_above_tool_limit(&CallSlots::new(CallSlots::resolve_limit(None)));
+        for requested in 0..=DEFAULT_MAX_CONCURRENT_TOOLS * 4 {
+            let limit = CallSlots::resolve_limit(Some(requested));
+            assert_sdk_limit_above_tool_limit(&CallSlots::new(limit));
+        }
+        // Holds even for a tool limit raised past the SDK floor.
+        assert_sdk_limit_above_tool_limit(&CallSlots::new(SDK_MIN_CONCURRENT_REQUESTS * 2));
+    }
+
+    /// The same invariant through the env path production uses, with
+    /// `PICK_MAX_CONCURRENT_TOOLS` set.
+    #[test]
+    fn sdk_request_limit_stays_above_the_env_tool_limit() {
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = std::env::var(MAX_CONCURRENT_TOOLS_ENV).ok();
+        for value in ["1", "4", "16", "500", "0", "not-a-number"] {
+            // SAFETY: only this test touches this variable, serialized by
+            // ENV_LOCK, and it is restored below.
+            unsafe { std::env::set_var(MAX_CONCURRENT_TOOLS_ENV, value) };
+            let call_slots = CallSlots::from_env();
+            assert!(call_slots.limit() <= DEFAULT_MAX_CONCURRENT_TOOLS);
+            assert_sdk_limit_above_tool_limit(&call_slots);
+        }
+        // SAFETY: as above.
+        unsafe {
+            match saved {
+                Some(v) => std::env::set_var(MAX_CONCURRENT_TOOLS_ENV, v),
+                None => std::env::remove_var(MAX_CONCURRENT_TOOLS_ENV),
+            }
+        }
+    }
+
+    /// Spec 6.3: a Pick at its limit refuses the next call with the busy code
+    /// and the call does not start. With one slot held by a parked call, the
+    /// second call must come back `pick_busy` while the tool's start count
+    /// stays at one; once the first call returns, its slot is free again.
+    /// Removing the `try_take` guard in `execute_with_context` turns this red.
+    #[tokio::test]
+    async fn execute_with_context_refuses_as_busy_past_the_call_limit() {
+        // Each successful call drains the Default scope's pending evidence
+        // into the process-global graph, so take the shared evidence test lock
+        // (session::EVIDENCE_TEST_LOCK) or this test can steal a node another
+        // test is asserting on.
+        let _evidence_guard = crate::session::evidence_test_lock();
+        let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let mut registry = ToolRegistry::new();
+        registry.register(BlockingTool {
+            starts: starts.clone(),
+            entered: entered.clone(),
+            release: release.clone(),
+        });
+        let mut connector = connector_with_registry(registry);
+        connector.call_slots = CallSlots::new(1);
+        let connector = Arc::new(connector);
+        let request = || json!({ "tool": "blocking_tool", "parameters": {} });
+
+        let holder = {
+            let connector = connector.clone();
+            let request = request();
+            tokio::spawn(async move {
+                let ctx: HashMap<String, String> = HashMap::new();
+                connector.execute_with_context(request, None, &ctx).await
+            })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+            .await
+            .expect("first call never started");
+
+        let ctx: HashMap<String, String> = HashMap::new();
+        // Bounded so a missing guard fails here instead of hanging the suite:
+        // without it the second call enters the parked tool and never returns.
+        let refused = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            connector.execute_with_context(request(), None, &ctx),
+        )
+        .await
+        .expect("a call past the limit must be refused at once, not run")
+        .expect("busy refusal must be a payload, not a transport error");
+        assert_eq!(refused["success"], json!(false), "{refused}");
+        assert_eq!(refused["error_code"], json!(BUSY_ERROR_CODE), "{refused}");
+        assert_eq!(
+            starts.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the refused call must not start the tool"
+        );
+
+        release.notify_one();
+        let first = holder
+            .await
+            .expect("holder task panicked")
+            .expect("first call failed");
+        assert_eq!(first["success"], json!(true), "{first}");
+
+        let again = {
+            let connector = connector.clone();
+            let request = request();
+            tokio::spawn(async move {
+                let ctx: HashMap<String, String> = HashMap::new();
+                connector.execute_with_context(request, None, &ctx).await
+            })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+            .await
+            .expect("the freed slot was not reused");
+        release.notify_one();
+        let again = again
+            .await
+            .expect("task panicked")
+            .expect("third call failed");
+        assert_eq!(again["success"], json!(true), "{again}");
+        assert_eq!(starts.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
     /// Fails the way a real tool does when its binary is missing: a classified
     /// error with the io cause attached (mirrors tool_connector's FailingTool).
     struct FailingTool;
@@ -1177,6 +2097,10 @@ mod tests {
     fn failing_connector() -> PickConnector {
         let mut registry = ToolRegistry::new();
         registry.register(FailingTool);
+        connector_with_registry(registry)
+    }
+
+    fn connector_with_registry(registry: ToolRegistry) -> PickConnector {
         let (event_tx, _event_rx) = broadcast::channel(16);
         PickConnector {
             tools: Arc::new(RwLock::new(registry)),
@@ -1192,6 +2116,9 @@ mod tests {
             matrix_api_url: String::new(),
             identities: Arc::new(pentest_core::identity::IdentityStore::new()),
             budget: pentest_core::budget::SessionBudget::default(),
+            call_slots: CallSlots::new(DEFAULT_MAX_CONCURRENT_TOOLS),
+            sandbox_probe: confined_by_bwrap,
+            isolation: IsolationAdvert::default(),
         }
     }
 
@@ -1204,6 +2131,16 @@ mod tests {
     /// (pick#476). Reverting the `e.chain()` call turns this red.
     #[tokio::test]
     async fn failure_result_carries_the_full_cause_chain() {
+        // A real tool run pushes evidence into the process-global
+        // PENDING_EVIDENCE/EVIDENCE_GRAPH as a side effect — take the shared
+        // evidence test lock (session::EVIDENCE_TEST_LOCK) so this test cannot
+        // race the session::tests drains, and clear any residue first so the
+        // Default scope starts deterministic.
+        let _evidence_guard = crate::session::evidence_test_lock();
+        let _default_scope = pentest_core::evidence::EvidenceScope::from_engagement_id(None);
+        crate::session::drain_tool_evidence_into_graph(&_default_scope);
+        crate::session::start_scan_evidence(&_default_scope);
+
         let connector = failing_connector();
         let ctx: HashMap<String, String> = HashMap::new();
 
@@ -1221,6 +2158,208 @@ mod tests {
         assert_eq!(
             error,
             "Tool execution error: nmap failed: nmap: command not found"
+        );
+    }
+
+    /// Pushes one evidence node, id taken from `params.id`, under the call's
+    /// evidence scope: the same write every real tool makes.
+    struct EvidenceProbeTool;
+
+    #[async_trait::async_trait]
+    impl pentest_core::tools::PentestTool for EvidenceProbeTool {
+        fn name(&self) -> &str {
+            "evidence_probe"
+        }
+        fn description(&self) -> &str {
+            "Pushes one evidence node"
+        }
+        fn schema(&self) -> pentest_core::tools::ToolSchema {
+            pentest_core::tools::ToolSchema::new("evidence_probe", "Pushes one evidence node")
+        }
+        async fn execute(
+            &self,
+            params: Value,
+            ctx: &pentest_core::tools::ToolContext,
+        ) -> pentest_core::error::Result<pentest_core::tools::ToolResult> {
+            let id = params["id"].as_str().unwrap_or("probe").to_string();
+            let node = pentest_core::evidence::EvidenceNode::new(
+                id,
+                "finding",
+                "Open port 22/tcp",
+                "SSH service detected",
+                "10.0.0.1",
+                pentest_core::export::Severity::Medium,
+                "probe",
+            );
+            pentest_tools::evidence_producer::push_evidence(ctx.evidence_scope(), node)
+                .expect("buffer accepts one node");
+            Ok(pentest_core::tools::ToolResult::success(json!({})))
+        }
+    }
+
+    async fn run(connector: &PickConnector, tool: &str, params: Value, engagement: Option<&str>) {
+        let mut ctx: HashMap<String, String> = HashMap::new();
+        if let Some(id) = engagement {
+            ctx.insert("engagement_id".to_string(), id.to_string());
+        }
+        let result = connector
+            .execute_with_context(json!({"tool": tool, "parameters": params}), None, &ctx)
+            .await
+            .expect("execute_with_context failed");
+        assert_eq!(result["success"], true, "{tool} failed: {result}");
+    }
+
+    fn evidence_ids(engagement: &str) -> Vec<String> {
+        let scope = pentest_core::evidence::EvidenceScope::Engagement(engagement.to_string());
+        crate::session::evidence_snapshot_for(&scope)
+            .into_iter()
+            .map(|n| n.id)
+            .collect()
+    }
+
+    /// pick#513: two engagements on one Pick, through the production path.
+    /// Each engagement's evidence holds only its own nodes, and B's begin_scan
+    /// leaves A's evidence intact. Reverting the connector to one shared
+    /// graph (clear everything on begin_scan, drain everything after a run)
+    /// turns this red.
+    #[tokio::test]
+    async fn engagements_on_one_pick_keep_separate_evidence() {
+        // A real tool run pushes evidence into the process-global evidence
+        // statics as a side effect — take the shared evidence test lock
+        // (session::EVIDENCE_TEST_LOCK) so this test cannot race the
+        // session::tests drains.
+        let _evidence_guard = crate::session::evidence_test_lock();
+
+        let mut registry = ToolRegistry::new();
+        registry.register(EvidenceProbeTool);
+        registry.register(pentest_tools::BeginScanTool);
+        let connector = connector_with_registry(registry);
+        let begin = json!({"conversation_id": "c", "agent_id": "a"});
+        let (a, b) = ("conn-iso-a", "conn-iso-b");
+
+        run(&connector, "begin_scan", begin.clone(), Some(a)).await;
+        run(
+            &connector,
+            "evidence_probe",
+            json!({"id": "conn-a-1"}),
+            Some(a),
+        )
+        .await;
+        run(&connector, "begin_scan", begin, Some(b)).await;
+        run(
+            &connector,
+            "evidence_probe",
+            json!({"id": "conn-b-1"}),
+            Some(b),
+        )
+        .await;
+        run(
+            &connector,
+            "evidence_probe",
+            json!({"id": "conn-a-2"}),
+            Some(a),
+        )
+        .await;
+
+        assert_eq!(evidence_ids(a), vec!["conn-a-1", "conn-a-2"]);
+        assert_eq!(evidence_ids(b), vec!["conn-b-1"]);
+    }
+
+    async fn call(
+        connector: &PickConnector,
+        tool: &str,
+        params: Value,
+        engagement: Option<&str>,
+    ) -> Value {
+        let mut ctx: HashMap<String, String> = HashMap::new();
+        if let Some(id) = engagement {
+            ctx.insert("engagement_id".to_string(), id.to_string());
+        }
+        connector
+            .execute_with_context(json!({"tool": tool, "parameters": params}), None, &ctx)
+            .await
+            .expect("execute_with_context failed")
+    }
+
+    fn listed_names(result: &Value) -> Vec<String> {
+        let mut names: Vec<String> = result["data"]["entries"]
+            .as_array()
+            .expect("list_files returns entries")
+            .iter()
+            .filter_map(|e| e["name"].as_str().map(str::to_string))
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn file_tool_connector(workspace: &std::path::Path) -> PickConnector {
+        let mut registry = ToolRegistry::new();
+        registry.register(pentest_tools::WriteFileTool);
+        registry.register(pentest_tools::ListFilesTool);
+        let mut connector = connector_with_registry(registry);
+        connector.workspace_path = Some(workspace.to_path_buf());
+        connector
+    }
+
+    /// pick#513 slice 2: each engagement's file tools work in its own
+    /// directory, so one engagement never lists (and so never uploads) a file
+    /// another engagement wrote; a call without an engagement keeps the
+    /// workspace root. Reverting the connector to hand every call the shared
+    /// workspace turns this red.
+    #[tokio::test]
+    async fn engagements_on_one_pick_keep_separate_workspace_files() {
+        // A real tool run pushes evidence into the process-global evidence
+        // statics as a side effect — take the shared evidence test lock
+        // (session::EVIDENCE_TEST_LOCK) so this test cannot race the
+        // session::tests drains.
+        let _evidence_guard = crate::session::evidence_test_lock();
+
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let connector = file_tool_connector(workspace.path());
+        let write = |name: &str| json!({"path": name, "content": "x"});
+
+        for (engagement, file) in [("ws-a", "a.txt"), ("ws-b", "b.txt")] {
+            let result = call(&connector, "write_file", write(file), Some(engagement)).await;
+            assert_eq!(result["success"], true, "write failed: {result}");
+        }
+
+        let list_a = call(&connector, "list_files", json!({}), Some("ws-a")).await;
+        assert_eq!(listed_names(&list_a), vec!["a.txt"]);
+        let list_b = call(&connector, "list_files", json!({}), Some("ws-b")).await;
+        assert_eq!(listed_names(&list_b), vec!["b.txt"]);
+
+        assert!(workspace
+            .path()
+            .join("engagements")
+            .join("ws-a")
+            .join("a.txt")
+            .exists());
+        let root = call(&connector, "list_files", json!({}), None).await;
+        assert_eq!(listed_names(&root), vec!["engagements"]);
+    }
+
+    /// An engagement id that is not a safe directory name is refused before
+    /// the tool runs, so it can never write outside its directory.
+    #[tokio::test]
+    async fn unsafe_engagement_id_is_refused_before_the_tool_runs() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let connector = file_tool_connector(workspace.path());
+
+        let result = call(
+            &connector,
+            "write_file",
+            json!({"path": "escaped.txt", "content": "x"}),
+            Some("../../outside"),
+        )
+        .await;
+
+        assert_eq!(result["success"], false, "{result}");
+        assert!(
+            std::fs::read_dir(workspace.path())
+                .unwrap()
+                .next()
+                .is_none(),
+            "nothing may be written for a refused call"
         );
     }
 }

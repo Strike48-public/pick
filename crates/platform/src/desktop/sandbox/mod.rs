@@ -91,6 +91,61 @@ pub fn current_backend() -> Option<config::SandboxBackend> {
     SANDBOX_MANAGER.get().map(|manager| manager.backend())
 }
 
+/// The backend that confines tool commands to their own workspace right now,
+/// or `None` when commands run on the host (sandbox off), the manager has not
+/// initialized yet, its environment has not been verified usable (see
+/// [`verified_backend`]), or the backend leaves the host disk visible (WSL).
+/// Fails closed: only a known, confining, verified backend counts. Like
+/// [`current_backend`], it never initializes the manager.
+pub fn workspace_confining_backend() -> Option<SandboxBackend> {
+    confining(
+        super::command::is_sandbox_enabled(),
+        verified_backend(SANDBOX_MANAGER.get().map(Arc::as_ref)),
+    )
+}
+
+/// The manager's backend, but only once a command has run on it (see
+/// [`SandboxManager::verify`]). A backend whose environment cannot run a
+/// command (the rootfs failed to extract, the Docker image or WSL distro is
+/// missing, bwrap cannot create its namespaces) does not count: every command
+/// on it fails, so it confines nothing usable and Pick must not claim
+/// engagement isolation for it.
+fn verified_backend(manager: Option<&SandboxManager>) -> Option<SandboxBackend> {
+    manager.and_then(SandboxManager::verified_backend)
+}
+
+/// Initialize the sandbox manager, set up its environment now (for bwrap and
+/// proot, download and provision the rootfs) instead of on the first tool
+/// call, and run a command through it ([`SandboxManager::verify`]). Returns
+/// the backend once a command ran on it. Pick calls this at connector start
+/// when the sandbox is on, so it can advertise engagement isolation without
+/// waiting for a call, and so a sandbox that cannot work is reported at start
+/// rather than on every call.
+pub async fn warm_up() -> SandboxResult<SandboxBackend> {
+    let manager = get_sandbox_manager().await?;
+    manager.verify().await
+}
+
+/// The command [`SandboxManager::verify`] runs to prove a backend can run
+/// commands: `true`, through the same executor as tool calls.
+const VERIFY_COMMAND: &str = "true";
+
+/// How long the verification command may take. Generous: a cold WSL distro or
+/// a `docker run` can take several seconds to start.
+const VERIFY_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The outcome of running [`VERIFY_COMMAND`] on one backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Verification {
+    backend: SandboxBackend,
+    /// The command exited 0 (and did not time out).
+    ran: bool,
+}
+
+fn confining(enabled: bool, backend: Option<SandboxBackend>) -> Option<SandboxBackend> {
+    backend.filter(|backend| enabled && backend.confines_workspace())
+}
+
 /// Get or initialize the global sandbox manager
 pub async fn get_sandbox_manager() -> SandboxResult<Arc<SandboxManager>> {
     tracing::debug!("[get_sandbox_manager] Attempting to get or initialize sandbox manager");
@@ -139,6 +194,12 @@ pub struct SandboxManager {
     config: SandboxConfig,
     rootfs_manager: rootfs::RootfsManager,
     state: Mutex<ManagerState>,
+    /// The last [`VERIFY_COMMAND`] outcome, and the backend it ran on; a tool
+    /// command that exits 0 also records the backend as verified. Only a
+    /// command that ran on the current backend counts as verified (read by
+    /// [`workspace_confining_backend`]); a backend switch or a failed setup
+    /// clears it.
+    verification: Mutex<Option<Verification>>,
 }
 
 #[derive(Debug)]
@@ -167,6 +228,7 @@ impl SandboxManager {
             config,
             rootfs_manager,
             state,
+            verification: Mutex::new(None),
         })
     }
 
@@ -179,12 +241,17 @@ impl SandboxManager {
     /// real executor, so this constructor lets those tests run in CI.
     #[cfg(test)]
     fn with_backend_for_test(backend: SandboxBackend) -> Self {
-        let config = SandboxConfig::default();
+        Self::with_config_for_test(backend, SandboxConfig::default())
+    }
+
+    #[cfg(test)]
+    fn with_config_for_test(backend: SandboxBackend, config: SandboxConfig) -> Self {
         let rootfs_manager = rootfs::RootfsManager::new(config.clone());
         Self {
             config,
             rootfs_manager,
             state: Mutex::new(ManagerState { backend }),
+            verification: Mutex::new(None),
         }
     }
 
@@ -339,11 +406,126 @@ impl SandboxManager {
             return Ok(());
         }
         state.backend = new_backend;
+        drop(state);
+        // No command has run on the new backend yet; it counts as verified
+        // once one does.
+        self.set_verification(None);
         Ok(())
     }
 
-    /// Ensure the sandbox environment is fully set up
+    /// The backend a command was verified to run on ([`Self::verify`]), if it
+    /// is still the current one. `None` before the first verification, after
+    /// a failed one, after a failed setup, and after a switch to a backend
+    /// that has not been verified.
+    pub fn verified_backend(&self) -> Option<SandboxBackend> {
+        let verification = self.verification()?;
+        (verification.ran && verification.backend == self.backend()).then_some(verification.backend)
+    }
+
+    /// Whether a command was verified to run on the current backend
+    /// ([`Self::verified_backend`]).
+    pub fn is_verified(&self) -> bool {
+        self.verified_backend().is_some()
+    }
+
+    fn verification(&self) -> Option<Verification> {
+        match self.verification.lock() {
+            Ok(guard) => *guard,
+            Err(poisoned) => *poisoned.into_inner(),
+        }
+    }
+
+    fn set_verification(&self, verification: Option<Verification>) {
+        match self.verification.lock() {
+            Ok(mut guard) => *guard = verification,
+            Err(poisoned) => *poisoned.into_inner() = verification,
+        }
+    }
+
+    /// Set the environment up ([`Self::ensure_ready`]) and prove that a
+    /// command runs on it: run [`VERIFY_COMMAND`] through the same executor as
+    /// tool calls and count the backend as verified only when it exits 0.
+    /// Setting up only proves the rootfs files are there; on a host where the
+    /// executor cannot start (root without SYS_ADMIN: bwrap's availability
+    /// probe passes with `--unshare-user`, but real commands as root leave that
+    /// out and fail to create the namespace) every command still fails.
+    ///
+    /// Cached per backend: once a command ran on the current backend this
+    /// does not run it again. Returns the verified backend, or why it is not.
+    pub async fn verify(&self) -> SandboxResult<SandboxBackend> {
+        self.verify_with(|backend| async move {
+            self.run_on(backend, VERIFY_COMMAND, VERIFY_TIMEOUT, None, None)
+                .await
+        })
+        .await
+    }
+
+    /// [`Self::verify`] with the command runner passed in, so tests can stand
+    /// in for an executor.
+    async fn verify_with<F, Fut>(&self, run: F) -> SandboxResult<SandboxBackend>
+    where
+        F: FnOnce(SandboxBackend) -> Fut,
+        Fut: std::future::Future<Output = SandboxResult<CommandResult>>,
+    {
+        let backend = self.backend();
+        self.ensure_ready().await?;
+        if self.verified_backend() == Some(backend) {
+            return Ok(backend);
+        }
+        let outcome = run(backend).await;
+        let ran = matches!(&outcome, Ok(r) if r.exit_code == 0 && !r.timed_out);
+        // Recorded for the backend the command ran on: if the manager switched
+        // backends meanwhile (a setup that started on bwrap and finished after
+        // the PTY shell's switch to proot), the current backend is not the one
+        // that ran it, so it does not count as verified.
+        self.set_verification(Some(Verification { backend, ran }));
+        if !ran {
+            let detail = match &outcome {
+                Ok(r) if r.timed_out => {
+                    format!(
+                        "`{VERIFY_COMMAND}` timed out after {}s",
+                        VERIFY_TIMEOUT.as_secs()
+                    )
+                }
+                Ok(r) => format!(
+                    "`{VERIFY_COMMAND}` exited {}: {}",
+                    r.exit_code,
+                    r.stderr.trim()
+                ),
+                Err(e) => format!("`{VERIFY_COMMAND}` could not start: {e}"),
+            };
+            tracing::error!(
+                "[SandboxManager::verify] the {backend} sandbox cannot run commands: {detail}"
+            );
+            return Err(SandboxError::NotVerified(format!("{backend}: {detail}")));
+        }
+        match self.verified_backend() {
+            Some(verified) => {
+                tracing::info!("[SandboxManager::verify] a command ran on the {verified} sandbox");
+                Ok(verified)
+            }
+            None => Err(SandboxError::NotVerified(format!(
+                "the sandbox switched from {backend} to {} while {backend} was being verified",
+                self.backend()
+            ))),
+        }
+    }
+
+    /// Ensure the sandbox environment is fully set up. A failure, including
+    /// one after an earlier success, clears the verification
+    /// ([`Self::verified_backend`]) until a command runs again.
     pub async fn ensure_ready(&self) -> SandboxResult<()> {
+        let result = self.set_up().await;
+        if let Err(e) = &result {
+            self.set_verification(None);
+            tracing::error!(
+                "[SandboxManager::ensure_ready] sandbox environment is not usable; commands fail closed: {e}"
+            );
+        }
+        result
+    }
+
+    async fn set_up(&self) -> SandboxResult<()> {
         let backend = self.lock_state()?.backend;
 
         match backend {
@@ -446,16 +628,84 @@ impl SandboxManager {
             "[SandboxManager::execute] Ensuring rootfs is ready for command: {}",
             pentest_core::provenance::redact_arg(cmd, known_secret)
         );
+        self.execute_with(
+            || self.verify(),
+            |backend| self.run_on(backend, cmd, timeout, working_dir, known_secret),
+        )
+        .await
+    }
+
+    /// [`Self::execute`] with the verification and the command runner passed
+    /// in, so tests can stand in for an executor.
+    async fn execute_with<V, VFut, R, RFut>(
+        &self,
+        verify: V,
+        run: R,
+    ) -> SandboxResult<CommandResult>
+    where
+        V: FnOnce() -> VFut,
+        VFut: std::future::Future<Output = SandboxResult<SandboxBackend>>,
+        R: FnOnce(SandboxBackend) -> RFut,
+        RFut: std::future::Future<Output = SandboxResult<CommandResult>>,
+    {
         self.ensure_ready().await?;
 
         // Read the backend once and dispatch on that snapshot, so a concurrent
         // `try_fallback_to` cannot flip the value between the log line and the
         // match arm.
         let backend = self.lock_state()?.backend;
+
+        // A backend nobody has checked yet (the sandbox was switched on after
+        // start, so warm-up did not run): check it once, so engagement
+        // isolation is advertised only for a backend a command ran on. The
+        // outcome is cached per backend, success or failure, so this runs at
+        // most once per backend; the tool command runs either way.
+        if self.verification().map(|v| v.backend) != Some(backend) {
+            let _ = verify().await;
+        }
+
         tracing::debug!(
             "[SandboxManager::execute] Rootfs ready, executing command with backend: {backend}"
         );
+        let result = run(backend).await;
+        // A tool command that exits 0 ran through this backend's executor,
+        // which is what the check proves. So it verifies the backend too: a
+        // check that failed only because it was slow (a cold start past
+        // VERIFY_TIMEOUT) does not keep isolation off until restart.
+        if matches!(&result, Ok(r) if r.exit_code == 0 && !r.timed_out) {
+            self.record_command_ran(backend);
+        }
+        result
+    }
 
+    /// Count `backend` as verified because a command exited 0 on it, unless
+    /// the manager has switched away from it meanwhile.
+    fn record_command_ran(&self, backend: SandboxBackend) {
+        let verified = Some(Verification { backend, ran: true });
+        let mut guard = match self.verification.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if *guard == verified || self.backend() != backend {
+            return;
+        }
+        *guard = verified;
+        drop(guard);
+        tracing::info!(
+            "[SandboxManager::execute] a command ran on the {backend} sandbox; it counts as verified"
+        );
+    }
+
+    /// Run `cmd` on `backend`'s executor: the one dispatch shared by tool
+    /// calls ([`Self::execute`]) and [`Self::verify`].
+    async fn run_on(
+        &self,
+        backend: SandboxBackend,
+        cmd: &str,
+        timeout: Duration,
+        working_dir: Option<&Path>,
+        known_secret: Option<&str>,
+    ) -> SandboxResult<CommandResult> {
         match backend {
             SandboxBackend::Bwrap => {
                 let executor = bwrap::BwrapExecutor::new(self.config.clone());
@@ -494,6 +744,340 @@ impl SandboxManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Engagement isolation (pick#513) rests on this: only an enabled sandbox
+    /// with a backend that hides the host disk counts. Treating WSL, a disabled
+    /// sandbox or an uninitialized manager as confining turns this red.
+    #[test]
+    fn confining_requires_an_enabled_workspace_only_backend() {
+        for backend in [
+            SandboxBackend::Bwrap,
+            SandboxBackend::Proot,
+            SandboxBackend::Docker,
+        ] {
+            assert_eq!(confining(true, Some(backend)), Some(backend));
+            assert_eq!(confining(false, Some(backend)), None, "{backend} while off");
+        }
+        assert_eq!(confining(true, Some(SandboxBackend::Wsl)), None);
+        assert_eq!(confining(true, None), None);
+    }
+
+    /// A stand-in rootfs that passes setup (`set_up` finds `bin/bash`,
+    /// `usr/bin/pacman` and the version marker) but holds no real programs:
+    /// the files are empty, so no command can run inside it.
+    fn stand_in_rootfs() -> (tempfile::TempDir, SandboxConfig) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = SandboxConfig {
+            data_dir: dir.path().to_path_buf(),
+            ..SandboxConfig::default()
+        };
+        let root = config.rootfs_dir();
+        for file in ["bin/bash", "bin/sh", "usr/bin/pacman", ".rootfs_version"] {
+            let path = root.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"").unwrap();
+        }
+        (dir, config)
+    }
+
+    fn exited(exit_code: i32, stderr: &str) -> SandboxResult<CommandResult> {
+        Ok(CommandResult::success(
+            String::new(),
+            stderr.to_string(),
+            exit_code,
+            5,
+        ))
+    }
+
+    /// The case from the review of https://github.com/Strike48-public/pick/pull/665:
+    /// root without SYS_ADMIN. bwrap's availability probe passes (it uses
+    /// `--unshare-user`) and setup passes (the rootfs files are there), but a
+    /// real command as root leaves `--unshare-user` out and fails to create
+    /// the namespace. No command ran, so no isolation is advertised.
+    #[tokio::test]
+    async fn setup_passes_but_a_command_fails_so_no_isolation_is_advertised() {
+        let (_dir, config) = stand_in_rootfs();
+        let manager = SandboxManager::with_config_for_test(SandboxBackend::Bwrap, config);
+
+        manager.ensure_ready().await.expect("setup passes");
+        let err = manager
+            .verify_with(|_| async {
+                exited(
+                    1,
+                    "bwrap: Creating new namespace failed: Operation not permitted",
+                )
+            })
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Creating new namespace failed"), "{err}");
+        assert!(!manager.is_verified());
+        assert_eq!(verified_backend(Some(&manager)), None);
+        assert_eq!(confining(true, verified_backend(Some(&manager))), None);
+    }
+
+    /// The same, through the real executor tool calls use: on the stand-in
+    /// rootfs `true` cannot run on any host (no bwrap, no namespaces, or an
+    /// empty `/bin/bash`), so setup passing is not enough to count.
+    #[tokio::test]
+    async fn verify_runs_a_real_command_through_the_executor() {
+        let (_dir, config) = stand_in_rootfs();
+        let manager = SandboxManager::with_config_for_test(SandboxBackend::Bwrap, config);
+
+        manager.ensure_ready().await.expect("setup passes");
+        assert!(manager.verify().await.is_err());
+        assert_eq!(confining(true, verified_backend(Some(&manager))), None);
+    }
+
+    /// A command that exits 0 verifies the backend, once: the result is
+    /// cached per backend, so it does not run again before every call.
+    #[tokio::test]
+    async fn a_command_that_runs_verifies_the_backend_once() {
+        let (_dir, config) = stand_in_rootfs();
+        let manager = SandboxManager::with_config_for_test(SandboxBackend::Bwrap, config);
+        let runs = std::sync::atomic::AtomicUsize::new(0);
+        let run = |backend: SandboxBackend| {
+            runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(backend, SandboxBackend::Bwrap);
+            async { exited(0, "") }
+        };
+
+        assert_eq!(
+            manager.verify_with(run).await.unwrap(),
+            SandboxBackend::Bwrap
+        );
+        assert_eq!(
+            manager.verify_with(run).await.unwrap(),
+            SandboxBackend::Bwrap
+        );
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            confining(true, verified_backend(Some(&manager))),
+            Some(SandboxBackend::Bwrap)
+        );
+    }
+
+    /// A timed-out command did not run to completion: not verified.
+    #[tokio::test]
+    async fn a_timed_out_command_does_not_verify() {
+        let (_dir, config) = stand_in_rootfs();
+        let manager = SandboxManager::with_config_for_test(SandboxBackend::Bwrap, config);
+        let err = manager
+            .verify_with(|_| async {
+                Ok(CommandResult::timeout(
+                    String::new(),
+                    "Command timed out".into(),
+                    60_000,
+                ))
+            })
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("timed out"), "{err}");
+        assert!(!manager.is_verified());
+    }
+
+    /// Verification belongs to the backend the command ran on. A setup that
+    /// started on bwrap and finished after the switch to proot (the PTY
+    /// shell's EACCES fallback) proved bwrap, not proot: nothing counts.
+    #[tokio::test]
+    async fn a_switch_during_verification_does_not_count() {
+        let (_dir, config) = stand_in_rootfs();
+        let manager = SandboxManager::with_config_for_test(SandboxBackend::Bwrap, config);
+        let err = manager
+            .verify_with(|backend| {
+                assert_eq!(backend, SandboxBackend::Bwrap);
+                manager.try_fallback_to(SandboxBackend::Proot).unwrap();
+                async { exited(0, "") }
+            })
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("switched from bwrap to proot"), "{err}");
+        assert_eq!(manager.backend(), SandboxBackend::Proot);
+        assert_eq!(verified_backend(Some(&manager)), None);
+    }
+
+    /// A backend switch after verification needs a new one; switching to the
+    /// same backend keeps it.
+    #[tokio::test]
+    async fn a_backend_switch_needs_a_new_verification() {
+        let (_dir, config) = stand_in_rootfs();
+        let manager = SandboxManager::with_config_for_test(SandboxBackend::Bwrap, config);
+        manager
+            .verify_with(|_| async { exited(0, "") })
+            .await
+            .unwrap();
+
+        manager.try_fallback_to(SandboxBackend::Bwrap).unwrap();
+        assert!(manager.is_verified(), "same backend keeps its verification");
+
+        manager.try_fallback_to(SandboxBackend::Proot).unwrap();
+        assert!(!manager.is_verified());
+        assert_eq!(verified_backend(Some(&manager)), None);
+    }
+
+    /// A manager whose setup fails (the k3s Pick image without `zstd` could
+    /// not extract the rootfs) has no verified backend, and a setup that
+    /// fails after an earlier verification clears it.
+    #[tokio::test]
+    async fn a_failed_setup_is_not_verified() {
+        // A data dir under a regular file: rootfs setup fails at once, before
+        // any download.
+        let config = SandboxConfig {
+            data_dir: std::path::PathBuf::from("/dev/null/pick-sandbox"),
+            ..SandboxConfig::default()
+        };
+        let manager = SandboxManager::with_config_for_test(SandboxBackend::Bwrap, config);
+        assert_eq!(verified_backend(Some(&manager)), None);
+
+        let ran = std::sync::atomic::AtomicBool::new(false);
+        let result = manager
+            .verify_with(|_| {
+                ran.store(true, std::sync::atomic::Ordering::SeqCst);
+                async { exited(0, "") }
+            })
+            .await;
+        assert!(result.is_err());
+        assert!(
+            !ran.load(std::sync::atomic::Ordering::SeqCst),
+            "no command runs on a failed setup"
+        );
+        assert_eq!(confining(true, verified_backend(Some(&manager))), None);
+
+        // Verified earlier, then setup fails (the rootfs went away).
+        manager.set_verification(Some(Verification {
+            backend: SandboxBackend::Bwrap,
+            ran: true,
+        }));
+        assert!(manager.is_verified());
+        assert!(manager.ensure_ready().await.is_err());
+        assert_eq!(confining(true, verified_backend(Some(&manager))), None);
+        assert_eq!(verified_backend(None), None);
+    }
+
+    /// A tool call on a backend nobody has checked yet (the sandbox was
+    /// switched on after start, so warm-up did not run) checks it first, then
+    /// runs the tool command. The check is cached per backend, so the next
+    /// call does not run it again.
+    #[tokio::test]
+    async fn execute_checks_an_unchecked_backend_once() {
+        let (_dir, config) = stand_in_rootfs();
+        let manager = SandboxManager::with_config_for_test(SandboxBackend::Bwrap, config);
+        let checks = std::sync::atomic::AtomicUsize::new(0);
+        let check = || {
+            checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            manager.verify_with(|_| async { exited(0, "") })
+        };
+
+        // The tool command fails, so only the check can verify the backend.
+        let result = manager
+            .execute_with(check, |_| async { exited(2, "no hosts up") })
+            .await
+            .unwrap();
+        assert_eq!(result.exit_code, 2);
+        assert_eq!(checks.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            confining(true, verified_backend(Some(&manager))),
+            Some(SandboxBackend::Bwrap)
+        );
+
+        manager
+            .execute_with(check, |_| async { exited(2, "no hosts up") })
+            .await
+            .unwrap();
+        assert_eq!(
+            checks.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "a checked backend is not checked again"
+        );
+    }
+
+    /// A check that failed only because it was slow (a cold start past
+    /// VERIFY_TIMEOUT) is cached, so the check does not run again. A later
+    /// tool command that exits 0 ran through the same executor and verifies
+    /// the backend, so isolation is not off until restart. A command that
+    /// fails does not.
+    #[tokio::test]
+    async fn a_command_that_runs_verifies_a_backend_whose_check_failed() {
+        let (_dir, config) = stand_in_rootfs();
+        let manager = SandboxManager::with_config_for_test(SandboxBackend::Bwrap, config);
+        manager
+            .verify_with(|_| async {
+                Ok(CommandResult::timeout(
+                    String::new(),
+                    "Command timed out".into(),
+                    60_000,
+                ))
+            })
+            .await
+            .unwrap_err();
+        assert!(!manager.is_verified());
+
+        let no_check = || async { panic!("a failed check is cached, not run again") };
+
+        manager
+            .execute_with(no_check, |_| async { exited(1, "failed") })
+            .await
+            .unwrap();
+        assert!(!manager.is_verified(), "a failing command proves nothing");
+
+        manager
+            .execute_with(no_check, |_| async {
+                Ok(CommandResult::timeout(String::new(), String::new(), 1))
+            })
+            .await
+            .unwrap();
+        assert!(!manager.is_verified(), "a timed-out command proves nothing");
+
+        manager
+            .execute_with(no_check, |backend| {
+                assert_eq!(backend, SandboxBackend::Bwrap);
+                async { exited(0, "") }
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            confining(true, verified_backend(Some(&manager))),
+            Some(SandboxBackend::Bwrap)
+        );
+    }
+
+    /// A command that ran on bwrap while the manager switched to proot (the
+    /// PTY shell's EACCES fallback) proves bwrap, not proot, so it does not
+    /// verify proot, and it does not overwrite a proot verification recorded
+    /// meanwhile.
+    #[tokio::test]
+    async fn a_command_that_ran_before_a_switch_does_not_touch_the_new_backend() {
+        let (_dir, config) = stand_in_rootfs();
+        let manager = SandboxManager::with_config_for_test(SandboxBackend::Bwrap, config);
+        manager.set_verification(Some(Verification {
+            backend: SandboxBackend::Bwrap,
+            ran: false,
+        }));
+        manager
+            .execute_with(
+                || async { panic!("bwrap was checked") },
+                |backend| {
+                    assert_eq!(backend, SandboxBackend::Bwrap);
+                    manager.try_fallback_to(SandboxBackend::Proot).unwrap();
+                    assert_eq!(verified_backend(Some(&manager)), None);
+                    manager.set_verification(Some(Verification {
+                        backend: SandboxBackend::Proot,
+                        ran: true,
+                    }));
+                    async { exited(0, "") }
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(manager.backend(), SandboxBackend::Proot);
+        assert_eq!(
+            verified_backend(Some(&manager)),
+            Some(SandboxBackend::Proot),
+            "proot's own verification is kept"
+        );
+    }
 
     // Ignored: this touches the network. On a host without bwrap/proot (e.g. a
     // CI runner), `detect_backend` falls through to `download_proot`, which now

@@ -39,6 +39,10 @@ spec:
               value: /data/connector
             - name: RUST_LOG
               value: {{ .Values.pick.logLevel | quote }}
+            {{- if not (dig "sandbox" "enabled" true .Values.pick) }}
+            - name: DISABLE_SANDBOX
+              value: "true"
+            {{- end }}
             {{- if .Values.connector.strikeUrl }}
             - name: STRIKE48_HOST
               value: {{ .Values.connector.strikeUrl | quote }}

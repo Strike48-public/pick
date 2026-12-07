@@ -16,17 +16,27 @@ pub enum ChatNoticeKind {
     TokenLimit,
     /// Some other upstream failure — usually transient.
     UpstreamError,
+    /// A requested action was accepted by the server (e.g. the Stop control's
+    /// stop request was accepted).
+    Success,
+    /// Neutral informational note (e.g. Stop pressed with nothing to stop).
+    Info,
 }
 
 impl ChatNoticeKind {
     /// Coarse Sentry classifier and a short, non-PII reason for
-    /// [`crate::telemetry::capture_agent_error`]. Both are stable, enum-like
-    /// strings: the reason is written to the persistent local log, so it must
-    /// never carry a host, argument, or scan output.
-    pub fn telemetry(self) -> (&'static str, &'static str) {
+    /// [`crate::telemetry::capture_agent_error`], or `None` for kinds that are
+    /// not agent errors (`Success`, `Info`) and must never be captured. Both
+    /// strings are stable and enum-like: the reason is written to the
+    /// persistent local log, so it must never carry a host, argument, or scan
+    /// output.
+    pub fn telemetry(self) -> Option<(&'static str, &'static str)> {
         match self {
-            ChatNoticeKind::TokenLimit => ("token_limit", "token or rate limit reached"),
-            ChatNoticeKind::UpstreamError => ("upstream", "agent backend error, no reply produced"),
+            ChatNoticeKind::TokenLimit => Some(("token_limit", "token or rate limit reached")),
+            ChatNoticeKind::UpstreamError => {
+                Some(("upstream", "agent backend error, no reply produced"))
+            }
+            ChatNoticeKind::Success | ChatNoticeKind::Info => None,
         }
     }
 }
@@ -203,12 +213,20 @@ mod tests {
         // the Sentry issue and is written to the persistent local log.
         assert_eq!(
             ChatNoticeKind::TokenLimit.telemetry(),
-            ("token_limit", "token or rate limit reached")
+            Some(("token_limit", "token or rate limit reached"))
         );
         assert_eq!(
             ChatNoticeKind::UpstreamError.telemetry(),
-            ("upstream", "agent backend error, no reply produced")
+            Some(("upstream", "agent backend error, no reply produced"))
         );
+    }
+
+    #[test]
+    fn informational_kinds_have_no_telemetry_classifier() {
+        // Success / Info are not agent errors: the type keeps them out of
+        // capture_agent_error rather than a comment.
+        assert_eq!(ChatNoticeKind::Success.telemetry(), None);
+        assert_eq!(ChatNoticeKind::Info.telemetry(), None);
     }
 
     #[test]

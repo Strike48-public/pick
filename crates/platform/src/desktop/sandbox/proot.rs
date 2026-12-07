@@ -328,23 +328,10 @@ impl ProotExecutor {
         command.kill_on_drop(true);
         let child = command.spawn().map_err(SandboxError::Io)?;
 
-        // Wait with timeout
-        match tokio::time::timeout(timeout, crate::desktop::wait_for_child_output(child)).await {
-            Ok(result) => {
-                let (stdout, stderr, exit_code) = result?;
-                Ok(CommandResult::success(
-                    stdout,
-                    stderr,
-                    exit_code,
-                    start.elapsed().as_millis() as u64,
-                ))
-            }
-            Err(_) => Ok(CommandResult::timeout(
-                String::new(),
-                "Command timed out".to_string(),
-                start.elapsed().as_millis() as u64,
-            )),
-        }
+        // Wait with timeout. A timed-out run keeps what it printed before the
+        // limit, flagged `timed_out`.
+        let output = crate::desktop::wait_for_child_output_within(child, timeout).await?;
+        Ok(output.into_result(start))
     }
 }
 

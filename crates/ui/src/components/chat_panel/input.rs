@@ -37,8 +37,30 @@ pub struct ChatInputProps {
     pub on_send: EventHandler<String>,
     /// True while a message is being sent to the API.
     pub is_sending: Signal<bool>,
-    /// True while the agent is processing a response.
+    /// True while the agent is processing a response. While true the Send
+    /// affordance is disabled and the Stop control is shown in its place.
     pub agent_thinking: Signal<bool>,
+    /// Called when the operator presses Stop during an in-flight turn.
+    pub on_stop: EventHandler<()>,
+}
+
+/// The Stop control shown beside the (disabled) Send button while a turn is in
+/// flight. Shared by both `ChatInput` variants. `onclick` is `MouseData`, which
+/// converts fine on every transport (only form data hits the liveview
+/// `convert_form_data` abort), and the JS send bridge only reacts to
+/// `.chat-send-btn`, so a Stop click never reaches it.
+#[component]
+fn StopButton(on_stop: EventHandler<()>) -> Element {
+    rsx! {
+        button {
+            class: "chat-stop-btn",
+            r#type: "button",
+            title: "Stop the agent turn",
+            aria_label: "Stop the agent turn",
+            onclick: move |_| on_stop.call(()),
+            "Stop"
+        }
+    }
 }
 
 /// Auto-resizing textarea + Send button — JS-bridge variant (macOS / Linux).
@@ -56,6 +78,7 @@ pub fn ChatInput(props: ChatInputProps) -> Element {
     let agent_thinking = props.agent_thinking;
     let disabled = is_sending() || agent_thinking();
     let on_send = props.on_send;
+    let on_stop = props.on_stop;
 
     // Re-focus the textarea when the agent finishes (disabled → enabled).
     use_effect(move || {
@@ -106,6 +129,13 @@ pub fn ChatInput(props: ChatInputProps) -> Element {
                 placeholder: if disabled { "Waiting for response..." } else { "Type a message..." },
                 disabled: disabled,
             }
+            // While a turn is in flight the Send button is disabled; the Stop
+            // control sits in the same row so the operator's hand is where it
+            // expects an in-flight control. Clicks on it never reach the JS
+            // send bridge (which only reacts to `.chat-send-btn`).
+            if agent_thinking() {
+                StopButton { on_stop }
+            }
             button {
                 class: "chat-send-btn",
                 // type=button so the browser doesn't fire an implicit form
@@ -136,6 +166,7 @@ pub fn ChatInput(props: ChatInputProps) -> Element {
     let agent_thinking = props.agent_thinking;
     let disabled = is_sending() || agent_thinking();
     let on_send = props.on_send;
+    let on_stop = props.on_stop;
 
     // Re-focus the textarea when agent finishes (disabled → enabled).
     use_effect(move || {
@@ -222,6 +253,11 @@ pub fn ChatInput(props: ChatInputProps) -> Element {
                 disabled: disabled,
                 onkeydown: on_keydown,
             }
+            // Stop control while a turn is in flight (same rationale as the
+            // JS-bridge variant above).
+            if agent_thinking() {
+                StopButton { on_stop }
+            }
             button {
                 class: "chat-send-btn",
                 r#type: "button",
@@ -230,5 +266,28 @@ pub fn ChatInput(props: ChatInputProps) -> Element {
                 "Send"
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stop_button_renders_a_labelled_non_submit_button() {
+        fn host() -> Element {
+            rsx! { StopButton { on_stop: move |_| {} } }
+        }
+        use dioxus::dioxus_core::NoOpMutations;
+        let mut dom = VirtualDom::new(host);
+        dom.rebuild(&mut NoOpMutations);
+        let html = dioxus_ssr::render(&dom);
+        assert!(html.contains("class=\"chat-stop-btn\""), "{html}");
+        assert!(html.contains("type=\"button\""), "{html}");
+        assert!(
+            html.contains("aria-label=\"Stop the agent turn\""),
+            "{html}"
+        );
+        assert!(html.contains(">Stop<"), "{html}");
     }
 }

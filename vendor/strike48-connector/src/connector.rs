@@ -1060,6 +1060,76 @@ impl ConnectorRunner {
         !self.config.read().await.auth_token.is_empty()
     }
 
+    /// Send the registration again on the live stream, so the server picks up
+    /// the connector's current `metadata()` and capabilities without a
+    /// reconnect. Registration metadata is otherwise read once per connection,
+    /// and a connector whose advertised state changes (for example a
+    /// capability it can no longer honour) would keep claiming the old value.
+    ///
+    /// Uses the same credentials as the post-approval in-stream re-register
+    /// (`complete_ott_registration`): the stored JWT, plus the session token
+    /// while it is still valid. The existing message loop handles the
+    /// `RegisterResponse`; a rejection ends the stream and the reconnect
+    /// registers again, which also reads fresh metadata.
+    ///
+    /// Returns `Ok(false)` without sending when there is nothing to update: no
+    /// stream (the next connection registers with fresh metadata anyway) or no
+    /// JWT yet (the post-approval registration does). If the send fails, the
+    /// runner drops the stream and reconnects promptly with the stored JWT, the
+    /// same fallback the post-approval path uses, and the error is returned.
+    pub async fn reregister(&self) -> Result<bool> {
+        let config = self.config.read().await.clone();
+        if config.auth_token.is_empty() {
+            return Ok(false);
+        }
+        if !self
+            .client
+            .read()
+            .await
+            .as_ref()
+            .is_some_and(|c| c.is_connected())
+        {
+            return Ok(false);
+        }
+
+        let session_token = {
+            let token = self.session_token.read().await.clone().unwrap_or_default();
+            if !token.is_empty() && !is_session_token_valid(&token, 30) {
+                String::new()
+            } else {
+                token
+            }
+        };
+        let register_msg = self.build_register_request(&config, &config.auth_token, &session_token);
+
+        let send_result = {
+            let client_guard = self.client.read().await;
+            match client_guard.as_ref() {
+                Some(client) => client.send_message(register_msg).await,
+                None => Err(ConnectorError::NotConnected),
+            }
+        };
+        match send_result {
+            Ok(()) => {
+                self.logger
+                    .info("Sent re-registration on existing stream (metadata refresh)");
+                Ok(true)
+            }
+            Err(e) => {
+                self.logger.warn(&format!(
+                    "In-stream re-register failed: {}, falling back to reconnect",
+                    e
+                ));
+                self.reconnect_with_jwt.store(true, Ordering::SeqCst);
+                let mut client_guard = self.client.write().await;
+                if let Some(ref mut client) = *client_guard {
+                    client.disconnect().await;
+                }
+                Err(e)
+            }
+        }
+    }
+
     /// Clear all cached credentials (session token, OTT provider state, and saved
     /// credentials file).  Used when the server signals that the connector's identity
     /// is no longer valid (admin de-registration, rejection, forced reconnect).
@@ -3259,6 +3329,77 @@ mod tests {
             outbound.try_recv().is_err(),
             "a cancelled job must not send its own ExecuteResponse"
         );
+    }
+
+    /// A connector whose advertised metadata can change after registration.
+    struct FlagConnector(Arc<AtomicBool>);
+    impl BaseConnector for FlagConnector {
+        fn connector_type(&self) -> &str {
+            "test-type"
+        }
+        fn version(&self) -> &str {
+            "1.0.0"
+        }
+        fn metadata(&self) -> HashMap<String, String> {
+            let mut metadata = HashMap::new();
+            if self.0.load(Ordering::SeqCst) {
+                metadata.insert("flag".to_string(), "v1".to_string());
+            }
+            metadata
+        }
+        fn execute(
+            &self,
+            _request: serde_json::Value,
+            _capability_id: Option<&str>,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<serde_json::Value>> + Send + '_>,
+        > {
+            Box::pin(async { Ok(serde_json::json!({})) })
+        }
+    }
+
+    fn registered_metadata(msg: proto::StreamMessage) -> HashMap<String, String> {
+        match msg.message {
+            Some(proto::stream_message::Message::RegisterRequest(req)) => {
+                req.capabilities.expect("capabilities").metadata
+            }
+            other => panic!("Expected RegisterRequest, got {:?}", other),
+        }
+    }
+
+    /// `reregister` relies on each registration reading `metadata()` afresh,
+    /// so a value the connector withdraws is not sent again.
+    #[test]
+    fn register_request_reads_current_metadata_each_time() {
+        let flag = Arc::new(AtomicBool::new(true));
+        let config = ConnectorConfig::default();
+        let runner = ConnectorRunner::new(config.clone(), Arc::new(FlagConnector(flag.clone())));
+
+        let first = registered_metadata(runner.build_register_request(&config, "jwt", ""));
+        assert_eq!(first.get("flag").map(String::as_str), Some("v1"));
+
+        flag.store(false, Ordering::SeqCst);
+        let second = registered_metadata(runner.build_register_request(&config, "jwt", ""));
+        assert!(!second.contains_key("flag"), "{second:?}");
+    }
+
+    /// With no JWT (approval pending) or no stream there is nothing to
+    /// refresh: the next registration reads fresh metadata anyway.
+    #[tokio::test]
+    async fn reregister_is_a_noop_without_jwt_or_stream() {
+        let flag = Arc::new(AtomicBool::new(true));
+        let runner = ConnectorRunner::new(
+            ConnectorConfig::default(),
+            Arc::new(FlagConnector(flag.clone())),
+        );
+        assert!(!runner.reregister().await.expect("no JWT is not an error"));
+
+        let config = ConnectorConfig {
+            auth_token: "jwt".to_string(),
+            ..Default::default()
+        };
+        let runner = ConnectorRunner::new(config, Arc::new(FlagConnector(flag)));
+        assert!(!runner.reregister().await.expect("no stream is not an error"));
     }
 
     #[test]

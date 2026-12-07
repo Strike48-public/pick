@@ -162,6 +162,22 @@ pub fn dbm_to_bars(dbm: i32) -> &'static str {
     quality_to_bars(dbm_to_quality(dbm))
 }
 
+/// How much of a timed-out run's output an error message quotes.
+const PARTIAL_OUTPUT_NOTE_MAX: usize = 2000;
+
+/// The part of a tool error that carries what a timed-out command printed
+/// before its limit, so the partial output is not lost when the run is
+/// reported as a failure. Long output is cut (on a char boundary) and says so.
+pub fn partial_output_note(stdout: &str) -> String {
+    let out = stdout.trim();
+    if out.is_empty() {
+        return "It printed nothing before the limit.".to_string();
+    }
+    let cut = out.floor_char_boundary(PARTIAL_OUTPUT_NOTE_MAX);
+    let more = if cut < out.len() { " [...cut]" } else { "" };
+    format!("Output before the limit: {}{more}", &out[..cut])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -258,5 +274,21 @@ mod tests {
             param_u16_opt(&json!({"port": "65535.0"}), "port"),
             Some(65535)
         );
+    }
+
+    #[test]
+    fn partial_output_note_quotes_and_cuts_the_output() {
+        assert_eq!(
+            partial_output_note("  \n"),
+            "It printed nothing before the limit."
+        );
+        assert_eq!(
+            partial_output_note("+ Server: x\n"),
+            "Output before the limit: + Server: x"
+        );
+        let long = "é".repeat(PARTIAL_OUTPUT_NOTE_MAX);
+        let note = partial_output_note(&long);
+        assert!(note.ends_with(" [...cut]"), "{note}");
+        assert!(note.len() < long.len() + 40);
     }
 }
