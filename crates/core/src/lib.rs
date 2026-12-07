@@ -30,6 +30,7 @@ pub mod secure_store;
 pub mod seed;
 pub mod settings;
 pub mod share;
+pub mod shell_mode;
 pub mod social_share;
 pub mod spans;
 pub mod specialist_spawner;

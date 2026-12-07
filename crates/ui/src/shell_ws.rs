@@ -72,8 +72,9 @@ async fn ws_handler(ws: WebSocketUpgrade, Query(params): Query<ShellParams>) -> 
 
     // Always read the authoritative shell mode from the persisted settings
     // rather than relying on the client to pass it (the workspace_app's
-    // settings signal can be stale).
-    let shell_mode = load_settings().shell_mode;
+    // settings signal can be stale). A saved Proot still runs as Native while
+    // this process has fallen back for lack of a sandbox backend.
+    let shell_mode = pentest_core::shell_mode::effective_shell_mode(load_settings().shell_mode);
 
     let workspace = crate::liveview_server::get_workspace_path();
     let cwd = if workspace.is_empty() {

@@ -324,28 +324,17 @@ pub fn connector_app(cfg: ConnectorAppConfig) -> Element {
         let mut s = load_settings();
         s.ensure_device_id();
         // Resolve the startup shell mode: first-run Proot bias for easy-mode-first
-        // builds, then coerce to Native when no sandbox backend exists so we never
+        // builds (saved), then Native when no sandbox backend exists so we never
         // try a sandbox that fails every command (macOS without Docker, Windows
-        // without WSL). See `resolve_shell_mode`.
-        let resolved = pentest_core::config::resolve_shell_mode(
-            s.shell_mode,
+        // without WSL). That fallback is for this session and is not saved.
+        let effective = pentest_core::shell_mode::apply_startup_shell_mode(
+            &mut s,
             cfg.default_proot,
-            s.last_config.is_none(),
             has_sandbox,
         );
-        if resolved != s.shell_mode {
-            tracing::info!(
-                "startup shell mode: {:?} -> {:?} (default_proot={}, sandbox_available={})",
-                s.shell_mode,
-                resolved,
-                cfg.default_proot,
-                has_sandbox
-            );
-            s.shell_mode = resolved;
-        }
         let _ = save_settings(&s);
         if let Some(set_sb) = cfg.set_sandbox {
-            set_sb(s.shell_mode == ShellMode::Proot);
+            set_sb(effective == ShellMode::Proot);
         }
         s
     });
@@ -1370,13 +1359,13 @@ pub fn connector_app(cfg: ConnectorAppConfig) -> Element {
                                         dispatch(AuthEvent::SignInRequested);
                                     },
                                     sandbox_available: sandbox_available(),
-                                    shell_mode: settings.read().shell_mode,
+                                    shell_mode: pentest_core::shell_mode::effective_shell_mode(settings.read().shell_mode),
                                     on_shell_mode_change: move |mode: ShellMode| {
                                         if mode == ShellMode::Proot && !sandbox_available() {
                                             return;
                                         }
                                         let mut s = settings.write();
-                                        s.shell_mode = mode;
+                                        pentest_core::shell_mode::choose_shell_mode(&mut s, mode);
                                         let _ = save_settings(&s);
                                         if let Some(set_sb) = cfg.set_sandbox {
                                             set_sb(mode == ShellMode::Proot);
@@ -1467,7 +1456,7 @@ pub fn connector_app(cfg: ConnectorAppConfig) -> Element {
 
                 AppScreen::Connected(page) => {
                     let host = config.read().host.clone();
-                    let shell_mode_str = match settings.read().shell_mode {
+                    let shell_mode_str = match pentest_core::shell_mode::effective_shell_mode(settings.read().shell_mode) {
                         ShellMode::Native => "native".to_string(),
                         ShellMode::Proot => "proot".to_string(),
                     };
@@ -1569,7 +1558,7 @@ pub fn connector_app(cfg: ConnectorAppConfig) -> Element {
                                     on_easy_mode_change: on_easy_mode_change,
                                     on_disconnect: move |_| on_disconnect(()),
                                     on_start_download: on_start_download,
-                                    settings_shell_mode: settings.read().shell_mode,
+                                    settings_shell_mode: pentest_core::shell_mode::effective_shell_mode(settings.read().shell_mode),
                                     sandbox_available: sandbox_available(),
                                     on_chat_event: {
                                         let d = dispatch.clone();
@@ -1587,7 +1576,7 @@ pub fn connector_app(cfg: ConnectorAppConfig) -> Element {
                                             return;
                                         }
                                         let mut s = settings.write();
-                                        s.shell_mode = mode;
+                                        pentest_core::shell_mode::choose_shell_mode(&mut s, mode);
                                         let _ = save_settings(&s);
                                         if let Some(set_sb) = cfg.set_sandbox {
                                             set_sb(mode == ShellMode::Proot);
