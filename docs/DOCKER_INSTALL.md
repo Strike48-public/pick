@@ -751,7 +751,7 @@ Pinned by the compose file and not configurable from `.env`:
 
 | Variable | Pinned to | Why |
 | --- | --- | --- |
-| `DISABLE_SANDBOX` | `true` | The image does not ship the in-container tool sandbox; the container is the isolation boundary. |
+| `DISABLE_SANDBOX` | `true` | Tools run directly in the container, and the container is the isolation boundary. The command sandbox needs `SYS_ADMIN` in a container, which the compose file does not grant. See [Running the image directly](#running-the-image-directly-without-the-compose-bundle) for running with the sandbox on. |
 | `MATRIX_TLS_INSECURE` | `false` | Certificate verification stays on. Use `MATRIX_TLS_CA_CERT` for a private CA. |
 
 ### Running the image directly (without the compose bundle)
@@ -829,15 +829,35 @@ full form. A bare host or an explicit `:443` both normalize to
 | `grpc://studio.example.com` | `grpc://studio.example.com:50051` |
 | `connectors-studio-grpc.example.com:50061` | unchanged — the **direct-gRPC** case (talking to the gateway service itself, not through the frontend), which is what the `:50061` examples in the source comments mean |
 
-A minimal direct run, mirroring the bundle's configuration (synthetic values
-— yours come from your Strike48 account and this guide's Configuration
-reference):
+Command sandbox: the connector runs tool commands in its own sandbox unless
+`DISABLE_SANDBOX=true` is set, and the image does not set it. Inside a
+container that sandbox needs the `SYS_ADMIN` capability, so a plain
+`docker run` has two working choices:
+
+| Choice | How | What you get |
+| --- | --- | --- |
+| **Sandbox off (the default here, and what the compose bundle pins)** | `DISABLE_SANDBOX=true` | Tools run directly in the container, and the container is the isolation boundary. Nothing is set up at start. The connector does not advertise engagement isolation. |
+| Sandbox on | `--cap-add SYS_ADMIN --cap-add SYS_PTRACE` (what the Helm chart grants with `pick.sandbox.enabled`), and room in the state volume for the sandbox rootfs (about 770 MB, downloaded and set up at start) | Tool commands are confined to their workspace. The connector advertises engagement isolation only after a command has run in the sandbox. `SYS_ADMIN` is a broad capability; grant it only on a host where that is acceptable. |
+
+Setting neither does not fall back to running tools on the host: the
+sandbox cannot run commands, every tool call fails closed with
+`Refusing to run on the host`, and no isolation is advertised. With the
+sandbox on, check the log after start: `sandbox ready; tool commands are
+confined to their workspace` means it works; `sandbox is on but cannot run
+commands` means it does not (add the capabilities, or set
+`DISABLE_SANDBOX=true`).
+
+A minimal direct run with the sandbox off, mirroring the bundle's
+configuration (synthetic values — yours come from your Strike48 account and
+this guide's Configuration reference; replace `X.Y.Z` with the release you
+are installing, see [Downloads](#downloads)):
 
 ```bash
 docker run -d --name pick-connector \
   --env-file .env \
-  -v pick-connector-data:/data/connector \
-  ghcr.io/strike48-public/pick:0.1.13
+  --cap-add NET_RAW --cap-add NET_ADMIN \
+  -v pick-state:/root \
+  ghcr.io/strike48-public/pick:X.Y.Z
 ```
 
 where `.env` holds at least:
@@ -847,7 +867,13 @@ STRIKE48_HOST=wss://studio.example.com
 STRIKE48_API_URL=https://studio.example.com/
 STRIKE48_TENANT=0192a7c4-3f5e-7b21-9d4a-6e8f0c1b2a3d   # tenant UUID, not a slug
 STRIKE48_INSTANCE_ID=0b9d62b9-6f2b-4e1a-9c3d-8a5e2f7d1c40  # generate once, keep forever
+DISABLE_SANDBOX=true   # tools run directly in the container; see the table above
 ```
+
+`NET_RAW` and `NET_ADMIN` give nmap and similar tools raw sockets, as in the
+compose file. To run with the sandbox on instead, drop the
+`DISABLE_SANDBOX` line and add `--cap-add SYS_ADMIN --cap-add SYS_PTRACE` to
+the command.
 
 If you have an approved connector's JWT, add `STRIKE48_TOKEN=...` to the same
 file. **Pass the token by environment or by a mounted file — never bake it
@@ -855,12 +881,13 @@ into an image layer and never pass it as a command-line argument** (a
 `docker run` argument is visible in the process list and in
 `docker inspect`; a layer is visible to anyone who can pull the image).
 
-Persistence: the connector's identity, saved credentials and approval state
-live under `HOME`, which the image sets to `/data/connector`
-(`Dockerfile:70`); credentials specifically land in
-`$HOME/.strike48/credentials/`. Mount a named volume (or bind mount) at
-`/data/connector` exactly as the example above does; without it, a recreated
-container forgets its approval and re-enrolls from scratch on every restart.
+Persistence: the published image runs as root with `HOME=/root`. The
+connector's saved credentials, keys, settings and approval state live
+there (credentials in `/root/.strike48/credentials/`, device settings in
+`/root/.config/pentest-connector`), and so does the sandbox rootfs when the
+sandbox is on. Mount a named volume (or bind mount) at `/root` exactly as the
+example above and the compose bundle do; without it, a recreated container
+forgets its approval and re-enrolls from scratch on every restart.
 
 A successful registration is visible in `docker logs` as the connector
 posting its registration to `STRIKE48_API_URL` and completing the approval
@@ -1232,7 +1259,8 @@ VPN, or, for names, DNS. For DNS, set your internal DNS servers with the
 | Connection fails with a port in `STRIKE48_HOST` | Hosted Studios are reached on 443 only; a port copied from a development setup will not answer | Remove the port from `STRIKE48_HOST` |
 | TLS or certificate errors in the log | A TLS-inspecting appliance re-signs traffic | Follow [Corporate proxy and private CA](#corporate-proxy-and-private-ca). Do not set `MATRIX_TLS_INSECURE` |
 | Logs say `Registered successfully` but nothing appears in Gateways | Wrong `STRIKE48_TENANT`, so it registered against another tenant | Confirm the UUID with Strike48, fix `.env`, `docker compose down -v`, `docker compose up -d` |
-| `docker pull` fails with `manifest unknown` (or the image tag looks like `v0.1.13`) | The image tag has a `v` prefix. Git tags are `v0.1.13`; **container tags are not** — they are `0.1.13` | Drop the `v`: `docker pull ghcr.io/strike48-public/pick:0.1.13`. The release page's Docker image section names the exact tag and digest |
+| `docker pull` fails with `manifest unknown` (or the image tag looks like `vX.Y.Z`) | The image tag has a `v` prefix. Git tags are `vX.Y.Z`; **container tags are not** — they are `X.Y.Z` | Drop the `v`: `docker pull ghcr.io/strike48-public/pick:X.Y.Z`. The release page's Docker image section names the exact tag and digest |
+| Every tool call fails with `Refusing to run on the host`, and the log shows `sandbox is on but cannot run commands` | A direct `docker run` with the command sandbox on but without `SYS_ADMIN` | Set `DISABLE_SANDBOX=true`, or add `--cap-add SYS_ADMIN --cap-add SYS_PTRACE`. See [Running the image directly](#running-the-image-directly-without-the-compose-bundle) |
 | `Registered successfully` but the connector is in a tenant you did not intend, or you "set `STRIKE48_TENANT` correctly" and it still went elsewhere | A stale `MATRIX_TENANT_ID` (or `TENANT_ID`) in another layer of the environment. The carriers are checked `MATRIX_TENANT_ID` → `STRIKE48_TENANT` → `TENANT_ID`, and a UUID-shaped value wins wherever it is, so an old UUID beats a correct slug | Unset `MATRIX_TENANT_ID` and `TENANT_ID` (check the container env with `docker inspect`, the host environment, and any compose override file), keep only `STRIKE48_TENANT` set to the UUID, `docker compose down -v`, start, approve |
 | The connector registers and is visible in the tenant, but Studio's app view cannot reach it (`App not found or connector is offline`) and Gateways shows it online | It registered with a tenant **slug** instead of the tenant **UUID**; Studio addresses the App-behavior connector by UUID | Put the tenant UUID in `STRIKE48_TENANT`, `docker compose down -v`, start, and approve the re-enrollment. See [Running the image directly](#running-the-image-directly-without-the-compose-bundle) |
 | Registration fails right after start with a token in `.env` | The token expired, was already used, or the line is set but empty | Get a fresh token or comment the line out and approve by hand |

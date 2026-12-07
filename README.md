@@ -40,28 +40,31 @@ A multiplatform penetration testing connector built with [Dioxus](https://dioxus
 - **Docker (Linux host):** follow [docs/DOCKER_INSTALL.md](docs/DOCKER_INSTALL.md). It starts with a setup choice, runs a preflight check, and has a section for installing with an AI coding agent. Quick start:
 
   ```bash
-  # Pull the image for a specific release (container tags have NO `v` prefix —
-  # git tags are `v0.1.13`, image tags are `0.1.13`):
-  docker pull ghcr.io/strike48-public/pick:0.1.13
+  # Replace X.Y.Z with a release version from the releases page. Container
+  # tags have NO `v` prefix: git tag vX.Y.Z, image tag X.Y.Z.
+  docker pull ghcr.io/strike48-public/pick:X.Y.Z
 
   # Minimal run (your values come from your Strike48 account; the guide's
-  # Configuration reference is the full set):
+  # Configuration reference is the full set). DISABLE_SANDBOX=true runs tools
+  # directly in the container, as the compose bundle does; keeping the command
+  # sandbox on instead needs --cap-add SYS_ADMIN (see the guide).
   docker run -d --name pick-connector \
     -e STRIKE48_HOST=wss://studio.example.com \
     -e STRIKE48_API_URL=https://studio.example.com/ \
-    -e STRIKE48_TENANT=<your tenant UUID — not the slug> \
+    -e STRIKE48_TENANT=<your tenant UUID, not the slug> \
     -e STRIKE48_INSTANCE_ID=<generate once, keep forever> \
-    -v pick-connector-data:/data/connector \
-    ghcr.io/strike48-public/pick:0.1.13
+    -e DISABLE_SANDBOX=true \
+    --cap-add NET_RAW --cap-add NET_ADMIN \
+    -v pick-state:/root \
+    ghcr.io/strike48-public/pick:X.Y.Z
   ```
 
   **Tag scheme and pinning:** each release publishes an immutable image at
-  its exact version tag (`0.1.13` — no `v` prefix, unlike the git tag
-  `v0.1.13`) plus a digest, both named on the release page. `latest` tracks
-  the newest release. **Pin the version tag (or digest) in any
-  long-lived configuration** — `latest` can change under you on the next
-  release; the compose bundle ships pinned to the release it was downloaded
-  from for exactly this reason.
+  its exact version tag (`X.Y.Z`, no `v` prefix, unlike the git tag
+  `vX.Y.Z`), and the release page names that tag and its digest. **Pin the
+  version tag or the digest.** `latest` and `main` are unreleased
+  development builds from `main`, not the newest release. The compose bundle
+  ships pinned to the release it was downloaded from.
 - **Native app (macOS, Windows, Linux):** download it from the [releases page](https://github.com/Strike48-public/pick/releases).
 - **From source:** see [docs/INSTALLATION.md](docs/INSTALLATION.md) and [Building](#building) below.
 
