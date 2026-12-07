@@ -304,6 +304,33 @@ impl PickConnector {
         })
     }
 
+    /// When the sandbox is on, set it up in the background (download and
+    /// provision the rootfs) and wake the isolation watcher when that ends, so
+    /// Pick advertises engagement isolation as soon as the sandbox is verified
+    /// usable. A sandbox that cannot be set up is logged as an error at start;
+    /// Pick then keeps withholding isolation, and tool calls fail closed.
+    pub(crate) fn spawn_sandbox_warm_up(
+        connector: Arc<Self>,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        if !pentest_platform::is_sandbox_enabled() {
+            return None;
+        }
+        Some(tokio::spawn(async move {
+            tracing::info!("sandbox is on; setting it up before advertising engagement isolation");
+            match pentest_platform::warm_sandbox().await {
+                Ok(backend) => tracing::info!(
+                    backend = backend.as_str(),
+                    "sandbox ready; tool commands are confined to their workspace"
+                ),
+                Err(e) => tracing::error!(
+                    error = e.as_str(),
+                    "sandbox is on but cannot run commands: Pick does not advertise engagement isolation, and sandboxed tool calls fail until this is fixed"
+                ),
+            }
+            connector.isolation.stale.notify_one();
+        }))
+    }
+
     /// Proxy an app request to the local LiveView server over IPC.
     async fn proxy_to_liveview(&self, request: &AppPageRequest) -> AppPageResponse {
         let path = &request.path;
@@ -1119,6 +1146,15 @@ mod tests {
 
     fn unconfined() -> Option<String> {
         None
+    }
+
+    /// With the sandbox off (saved Native, `DISABLE_SANDBOX`), connecting
+    /// does not set the sandbox up: no rootfs, distro or image at boot.
+    #[tokio::test]
+    async fn no_sandbox_warm_up_when_the_sandbox_is_off() {
+        pentest_platform::set_use_sandbox(false);
+        let connector = Arc::new(test_connector());
+        assert!(PickConnector::spawn_sandbox_warm_up(connector).is_none());
     }
 
     fn test_connector() -> PickConnector {

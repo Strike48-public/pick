@@ -181,6 +181,11 @@ async fn main() -> anyhow::Result<()> {
         config.aggression_level.cost_multiplier()
     );
 
+    // Apply the saved shell mode before the connector starts: connecting
+    // starts the sandbox warm-up when the sandbox is on, so a Pick saved as
+    // Native must not reach it with the sandbox still at its default (on).
+    apply_saved_shell_mode();
+
     // Create tool registry
     let tools = create_tool_registry();
     tracing::info!("Registered {} tools", tools.tools().len());
@@ -386,6 +391,21 @@ fn print_usage() {
     eprintln!("  STRIKEHUB_SOCKET     Unix socket path (IPC mode)");
 }
 
+/// Apply the persisted shell mode, the way the UI does when it opens
+/// (`WorkspaceApp`). Headless has no UI open at boot, so without this a Pick
+/// saved as Native would keep the sandbox at its default (on) and set it up
+/// at connect: the rootfs on Linux, the WSL distro, the Docker image. Only
+/// Native changes anything: the sandbox is on by default, and
+/// `DISABLE_SANDBOX` wins over a saved Proot (`set_use_sandbox`).
+fn apply_saved_shell_mode() -> ShellMode {
+    let mode = load_settings().shell_mode;
+    if mode == ShellMode::Native {
+        tracing::info!("saved shell mode is Native: tool commands run on the host, no sandbox");
+        pentest_platform::set_use_sandbox(false);
+    }
+    mode
+}
+
 /// Initialize usage telemetry from persisted settings (#278, #527), mirroring
 /// the desktop app's startup resolution in `connector_app`:
 /// - `telemetry_enabled`: the persisted opt-out flag (on by default);
@@ -540,5 +560,48 @@ mod tests {
             }
             None => panic!("headless restart must still call telemetry::init (#527)"),
         }
+    }
+
+    /// A headless or StrikeHub Pick saved as Native turns the sandbox off at
+    /// boot, before the connector starts (and with it the sandbox warm-up), so
+    /// it never starts the rootfs, distro or image setup. A saved Proot leaves
+    /// the sandbox as it was.
+    #[test]
+    fn headless_startup_applies_the_saved_shell_mode() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_home = std::env::var("HOME").ok();
+        let prev_xdg = std::env::var("XDG_CONFIG_HOME").ok();
+        let env_disabled = std::env::var("DISABLE_SANDBOX")
+            .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
+            .unwrap_or(false);
+
+        // Saved Proot: the sandbox stays on.
+        let _tmp1 = isolated_settings_dir();
+        let mut settings = load_settings();
+        settings.shell_mode = ShellMode::Proot;
+        save_settings(&settings).expect("persist Proot");
+        pentest_platform::set_use_sandbox(true);
+        let proot = apply_saved_shell_mode();
+        let proot_enabled = pentest_platform::is_sandbox_enabled();
+
+        // Saved Native: the sandbox goes off.
+        let _tmp2 = isolated_settings_dir();
+        let mut settings = load_settings();
+        settings.shell_mode = ShellMode::Native;
+        save_settings(&settings).expect("persist Native");
+        let native = apply_saved_shell_mode();
+        let native_enabled = pentest_platform::is_sandbox_enabled();
+        restore_env(&prev_home, &prev_xdg);
+
+        assert_eq!(proot, ShellMode::Proot);
+        assert_eq!(
+            proot_enabled, !env_disabled,
+            "a saved Proot keeps the sandbox"
+        );
+        assert_eq!(native, ShellMode::Native);
+        assert!(
+            !native_enabled,
+            "a saved Native turns the sandbox off at boot"
+        );
     }
 }

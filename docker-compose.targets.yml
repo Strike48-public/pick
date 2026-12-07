@@ -150,12 +150,12 @@ services:
       MATRIX_TLS_INSECURE: "${MATRIX_TLS_INSECURE:-false}"
       STRIKE48_ACCEPT_INVALID_CERTS: "${STRIKE48_ACCEPT_INVALID_CERTS:-false}"
       RUST_LOG: "${RUST_LOG:-info,strike48_connector=info}"
-      # Disable the proot/BlackArch sandbox: this slim demo image doesn't ship the
-      # sandbox rootfs (or `zstd` to extract it), so sandboxed external tools (e.g.
-      # webwright, nmap) fail-closed with "Rootfs extraction incomplete". Tools run
-      # directly in the container instead — fine for the demo, whose isolation is
-      # the container + the internal scan-net, not the in-container sandbox. (The
-      # full sandbox lives in the prod Kali image built from Dockerfile.scratch.)
+      # Disable the proot/BlackArch sandbox: the image ships `zstd` but not the
+      # sandbox rootfs, so with the sandbox on Pick would download and unpack
+      # it (about 770 MB) at boot before any tool runs. Tools run directly in the
+      # container instead — fine for the demo, whose isolation is the container
+      # + the internal scan-net, not the in-container sandbox. Set
+      # DISABLE_SANDBOX=false to use the sandbox here.
       DISABLE_SANDBOX: "${DISABLE_SANDBOX:-true}"
       # Same-origin base for the OTT post-approval callback. The vendored SDK
       # resolves the register URL as: STRIKE48_API_URL > derived-from-dialed-
