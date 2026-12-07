@@ -1148,6 +1148,15 @@ mod tests {
         None
     }
 
+    /// With the sandbox off (saved Native, `DISABLE_SANDBOX`), connecting
+    /// does not set the sandbox up: no rootfs, distro or image at boot.
+    #[tokio::test]
+    async fn no_sandbox_warm_up_when_the_sandbox_is_off() {
+        pentest_platform::set_use_sandbox(false);
+        let connector = Arc::new(test_connector());
+        assert!(PickConnector::spawn_sandbox_warm_up(connector).is_none());
+    }
+
     fn test_connector() -> PickConnector {
         let (event_tx, _event_rx) = broadcast::channel(16);
         PickConnector {
