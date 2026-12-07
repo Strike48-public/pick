@@ -74,7 +74,7 @@ pt_no() { fail=$((${fail:-0} + 1)); printf 'FAIL - %s\n' "$1" >&2; }
 PT_REPO="$PII_T/repo"
 PT_XDG="$PII_T/xdg"
 PT_SHARED="$PT_XDG/strike48/pii-names"
-mkdir -p "$PT_REPO/scripts" "$PT_REPO/.githooks" "$PT_XDG/strike48" "$PII_T/home/.config/strike48"
+mkdir -p "$PT_REPO/scripts" "$PT_REPO/.githooks" "$PT_XDG/strike48" "$PII_T/homedir/.config/strike48"
 cp "$SCANNER" "$PT_REPO/scripts/check-pii.sh"
 cp "$SCRIPT_DIR/../.githooks/pre-commit" "$SCRIPT_DIR/../.githooks/commit-msg" "$PT_REPO/.githooks/"
 chmod +x "$PT_REPO/scripts/check-pii.sh" "$PT_REPO/.githooks/"*
@@ -110,8 +110,8 @@ else
     pt_no "shared list \$XDG_CONFIG_HOME/strike48/pii-names is read when nothing else is set"
 fi
 
-printf 'Zyxhome\n' >"$PII_T/home/.config/strike48/pii-names"
-if [[ "$(pt_scan 'mentions Zyxhome' --no-xdg HOME="$PII_T/home")" == 1 ]]; then
+printf 'Zyxhome\n' >"$PII_T/homedir/.config/strike48/pii-names"
+if [[ "$(pt_scan 'mentions Zyxhome' --no-xdg HOME="$PII_T/homedir")" == 1 ]]; then
     pt_ok "without XDG_CONFIG_HOME the shared list is ~/.config/strike48/pii-names"
 else
     pt_no "without XDG_CONFIG_HOME the shared list is ~/.config/strike48/pii-names"

@@ -25,11 +25,11 @@ no() { echo "  FAIL $1" >&2; fail=$((fail + 1)); }
 
 T="$(mktemp -d)"
 trap 'rm -rf "$T"' EXIT
-mkdir -p "$T/bin" "$T/home/.ssh"
+mkdir -p "$T/bin" "$T/homedir/.ssh"
 readonly XDG="$T/xdg"
 readonly DEST_DIR="$XDG/strike48"
 readonly DEST="$DEST_DIR/pii-names"
-readonly SSH_KEY="$T/home/.ssh/id_ed25519"
+readonly SSH_KEY="$T/homedir/.ssh/id_ed25519"
 
 # gh: records its argv, prints a fake ciphertext, exits $GH_RC.
 cat >"$T/bin/gh" <<EOF
@@ -70,7 +70,7 @@ run() {
     [[ "${1:-}" == "--" ]] && shift
     rc=0
     env -u SOPS_AGE_KEY_FILE -u SOPS_AGE_KEY -u SOPS_AGE_KEY_CMD -u SOPS_AGE_SSH_PRIVATE_KEY_FILE \
-        -u XDG_CONFIG_HOME PATH="$path" HOME="$T/home" "${xdg[@]}" "${envs[@]}" \
+        -u XDG_CONFIG_HOME PATH="$path" HOME="$T/homedir" "${xdg[@]}" "${envs[@]}" \
         bash "$SRC" "$@" >"$T/out" 2>&1 || rc=$?
 }
 # GNU stat first: on Linux `stat -f` means filesystem status and succeeds,
@@ -96,9 +96,9 @@ no_names_printed && ok "no name is printed" || no "a name was printed"
 grep -q '^api repos/Strike48/dev-secrets/contents/secrets/pii/names.sops.yaml ' "$T/gh.argv" 2>/dev/null \
     && ok "defaults to the dev-secrets file" || no "defaults to the dev-secrets file"
 
-rm -rf "$T/home/.config"
+rm -rf "$T/homedir/.config"
 run --no-xdg SOPS_JSON="$GOOD"
-[[ $rc == 0 && -s "$T/home/.config/strike48/pii-names" ]] \
+[[ $rc == 0 && -s "$T/homedir/.config/strike48/pii-names" ]] \
     && ok "without XDG_CONFIG_HOME writes ~/.config/strike48/pii-names" \
     || no "without XDG_CONFIG_HOME writes ~/.config/strike48/pii-names (rc=$rc)"
 
