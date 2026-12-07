@@ -9,7 +9,7 @@ use pentest_core::tools::{
     execute_timed, ParamType, PentestTool, Platform, ToolContext, ToolParam, ToolResult, ToolSchema,
 };
 use pentest_core::validation::validate_target;
-use pentest_platform::{get_platform, CommandExec};
+use pentest_platform::{get_platform, CommandExec, CommandResult};
 use serde_json::{json, Value};
 use std::time::Duration;
 
@@ -127,23 +127,46 @@ impl PentestTool for Enum4linuxTool {
             let args_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
 
             // Execute enum4linux
+            let limit = Duration::from_secs(300);
             let result = platform
-                .execute_command("enum4linux", &args_refs, Duration::from_secs(300))
+                .execute_command("enum4linux", &args_refs, limit)
                 .await?;
 
-            // enum4linux may return non-zero even on partial success
-            if result.stdout.is_empty() && !result.stderr.is_empty() {
-                return Err(pentest_core::error::Error::ToolExecution(format!(
-                    "enum4linux failed: {}",
-                    result.stderr
-                )));
-            }
-
-            // Parse enum4linux output
-            parse_enum4linux_output(&result.stdout, &target)
+            interpret_enum4linux_result(&result, &target, limit)
         })
         .await
     }
+}
+
+/// Turn an enum4linux run into a tool result.
+///
+/// A run cut off by the time limit is a failure even when enum4linux printed
+/// some sections first: the enumeration did not finish, so its user, share
+/// and group counts are not the target's. The output printed before the limit
+/// goes into the error so it is not lost. A finished run fails only when it
+/// printed nothing but an error: enum4linux may exit non-zero on partial
+/// success.
+fn interpret_enum4linux_result(
+    result: &CommandResult,
+    target: &str,
+    limit: Duration,
+) -> Result<Value> {
+    if result.timed_out {
+        return Err(pentest_core::error::Error::ToolExecution(format!(
+            "enum4linux timed out after {}s; the enumeration of {target} did not finish. {}",
+            limit.as_secs(),
+            crate::util::partial_output_note(&result.stdout)
+        )));
+    }
+    if result.stdout.is_empty() && !result.stderr.is_empty() {
+        return Err(pentest_core::error::Error::ToolExecution(format!(
+            "enum4linux failed: {}",
+            result.stderr
+        )));
+    }
+
+    // Parse enum4linux output
+    parse_enum4linux_output(&result.stdout, target)
 }
 
 /// Parse enum4linux output
@@ -232,4 +255,63 @@ fn parse_enum4linux_output(stdout: &str, target: &str) -> Result<Value> {
         "summary": format!("Found {} users, {} shares, {} groups", users.len(), shares.len(), groups.len()),
         "raw_output": stdout,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TARGET: &str = "10.0.0.7";
+    const PARTIAL: &str =
+        "Starting enum4linux v0.9.1\n ==== Users on 10.0.0.7 ====\nuser:[alice] rid:[0x3e8]\n";
+
+    #[test]
+    fn a_timed_out_run_is_a_failure_even_with_output() {
+        let result = CommandResult::timeout(PARTIAL.into(), "Command timed out".into(), 300_000);
+        let err = interpret_enum4linux_result(&result, TARGET, Duration::from_secs(300))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("enum4linux timed out after 300s"), "{err}");
+        assert!(err.contains("did not finish"), "{err}");
+        assert!(err.contains("user:[alice]"), "{err}");
+    }
+
+    #[test]
+    fn a_finished_run_parses_its_output() {
+        let result = CommandResult::success(PARTIAL.into(), String::new(), 0, 9_000);
+        let v = interpret_enum4linux_result(&result, TARGET, Duration::from_secs(300)).unwrap();
+        assert_eq!(v["user_count"], 1);
+    }
+
+    #[test]
+    fn a_finished_run_with_only_an_error_is_a_failure() {
+        let result = CommandResult::success(String::new(), "boom".into(), 1, 10);
+        let err = interpret_enum4linux_result(&result, TARGET, Duration::from_secs(300))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("enum4linux failed: boom"), "{err}");
+    }
+
+    /// An `enum4linux` that prints its first section and then hangs past the
+    /// limit, run through the platform's real executor: a failure, not
+    /// "Found 1 users, 0 shares, 0 groups".
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_enum4linux_that_prints_then_hangs_is_a_failure() {
+        // Stand-in for enum4linux: print, then hang past the limit.
+        let script =
+            "printf ' ==== Users on 10.0.0.7 ====\\nuser:[alice] rid:[0x3e8]\\n'; exec sleep 30";
+        pentest_platform::set_use_sandbox(false);
+        let limit = Duration::from_millis(700);
+        let result = get_platform()
+            .execute_command("sh", &["-c", script], limit)
+            .await
+            .expect("a timeout is a result, not an error");
+        assert!(result.timed_out, "{result:?}");
+        assert!(result.stdout.contains("user:[alice]"), "{result:?}");
+        let err = interpret_enum4linux_result(&result, TARGET, limit)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("did not finish"), "{err}");
+    }
 }

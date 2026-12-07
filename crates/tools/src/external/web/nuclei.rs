@@ -9,7 +9,7 @@ use pentest_core::tools::{
     execute_timed, ExternalDependency, ParamType, PentestTool, Platform, ToolCategory, ToolContext,
     ToolParam, ToolResult, ToolSchema,
 };
-use pentest_platform::{get_platform, CommandExec};
+use pentest_platform::{get_platform, CommandExec, CommandResult};
 use serde_json::{json, Value};
 use std::time::Duration;
 
@@ -124,15 +124,7 @@ impl PentestTool for NucleiTool {
                 .execute_command("nuclei", &args_refs, Duration::from_secs(timeout_secs))
                 .await?;
 
-            if result.timed_out {
-                return interpret_timed_out_nuclei_run(
-                    &result.stdout,
-                    &result.stderr,
-                    &target,
-                    timeout_secs,
-                );
-            }
-            interpret_nuclei_run(result.exit_code, &result.stdout, &result.stderr, &target)
+            interpret_nuclei_result(&result, &target, timeout_secs)
         })
         .await
     }
@@ -185,6 +177,25 @@ fn build_nuclei_args(params: &Value, target: &str) -> Vec<String> {
     }
 
     builder.build()
+}
+
+/// Turn a nuclei run (finished or cut off by the tool's `timeout`) into a
+/// tool result. This is the one place that decides on `timed_out`: a timed-out
+/// run keeps the findings it printed as a partial result, never a clean one.
+fn interpret_nuclei_result(
+    result: &CommandResult,
+    target: &str,
+    timeout_secs: u64,
+) -> Result<Value> {
+    if result.timed_out {
+        return interpret_timed_out_nuclei_run(
+            &result.stdout,
+            &result.stderr,
+            target,
+            timeout_secs,
+        );
+    }
+    interpret_nuclei_run(result.exit_code, &result.stdout, &result.stderr, target)
 }
 
 /// Turn a finished nuclei process into a tool result.
@@ -486,10 +497,15 @@ mod tests {
         assert_eq!(v["count"], 1);
     }
 
+    /// The result the platform returns for a run cut off by the time limit.
+    fn timed_out(stdout: &str) -> CommandResult {
+        CommandResult::timeout(stdout.to_string(), "Command timed out".into(), 240_000)
+    }
+
     #[test]
     fn timed_out_run_keeps_the_findings_printed_before_the_limit() {
         let stdout = format!("{GRAFANA_LINE}\n");
-        let v = interpret_timed_out_nuclei_run(&stdout, "Command timed out", TARGET, 240).unwrap();
+        let v = interpret_nuclei_result(&timed_out(&stdout), TARGET, 240).unwrap();
         assert_eq!(v["count"], 1);
         assert_eq!(v["timed_out"], true);
         assert_eq!(v["partial"], true);
@@ -501,8 +517,18 @@ mod tests {
     }
 
     #[test]
+    fn finished_result_is_not_reported_as_partial() {
+        let stdout = format!("{GRAFANA_LINE}\n");
+        let finished = CommandResult::success(stdout, String::new(), 0, 1_000);
+        let v = interpret_nuclei_result(&finished, TARGET, 240).unwrap();
+        assert_eq!(v["count"], 1);
+        assert!(v.get("partial").is_none(), "{v}");
+        assert!(v.get("timed_out").is_none(), "{v}");
+    }
+
+    #[test]
     fn timed_out_run_without_findings_is_a_failure_not_a_clean_result() {
-        let err = interpret_timed_out_nuclei_run("", "Command timed out", TARGET, 60)
+        let err = interpret_nuclei_result(&timed_out(""), TARGET, 60)
             .unwrap_err()
             .to_string();
         assert!(err.contains("timed out after 60s"), "{err}");

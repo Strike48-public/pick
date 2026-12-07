@@ -443,8 +443,9 @@ pub(crate) async fn execute_command_direct(
 /// (leader-only) leaves behind on job-cancel or timeout (Strike48/matrix#4684).
 ///
 /// Safety against killing an unrelated group: the guard is disarmed the moment
-/// the child is observed to exit (reaped by `wait_for_child_output`). It only
-/// ever signals while the child has NOT been reaped, so the pid/pgid cannot yet
+/// the child is observed to exit (reaped by `wait_for_child_output_within`,
+/// which returns `timed_out: false` only after reaping it). It only ever
+/// signals while the child has NOT been reaped, so the pid/pgid cannot yet
 /// have been recycled by the kernel for an unrelated process group.
 #[cfg(unix)]
 struct ProcessGroupKiller {
