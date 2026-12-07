@@ -194,7 +194,8 @@ pub struct SandboxManager {
     config: SandboxConfig,
     rootfs_manager: rootfs::RootfsManager,
     state: Mutex<ManagerState>,
-    /// The last [`VERIFY_COMMAND`] outcome, and the backend it ran on. Only a
+    /// The last [`VERIFY_COMMAND`] outcome, and the backend it ran on; a tool
+    /// command that exits 0 also records the backend as verified. Only a
     /// command that ran on the current backend counts as verified (read by
     /// [`workspace_confining_backend`]); a backend switch or a failed setup
     /// clears it.
@@ -627,6 +628,26 @@ impl SandboxManager {
             "[SandboxManager::execute] Ensuring rootfs is ready for command: {}",
             pentest_core::provenance::redact_arg(cmd, known_secret)
         );
+        self.execute_with(
+            || self.verify(),
+            |backend| self.run_on(backend, cmd, timeout, working_dir, known_secret),
+        )
+        .await
+    }
+
+    /// [`Self::execute`] with the verification and the command runner passed
+    /// in, so tests can stand in for an executor.
+    async fn execute_with<V, VFut, R, RFut>(
+        &self,
+        verify: V,
+        run: R,
+    ) -> SandboxResult<CommandResult>
+    where
+        V: FnOnce() -> VFut,
+        VFut: std::future::Future<Output = SandboxResult<SandboxBackend>>,
+        R: FnOnce(SandboxBackend) -> RFut,
+        RFut: std::future::Future<Output = SandboxResult<CommandResult>>,
+    {
         self.ensure_ready().await?;
 
         // Read the backend once and dispatch on that snapshot, so a concurrent
@@ -640,14 +661,39 @@ impl SandboxManager {
         // outcome is cached per backend, success or failure, so this runs at
         // most once per backend; the tool command runs either way.
         if self.verification().map(|v| v.backend) != Some(backend) {
-            let _ = self.verify().await;
+            let _ = verify().await;
         }
 
         tracing::debug!(
             "[SandboxManager::execute] Rootfs ready, executing command with backend: {backend}"
         );
-        self.run_on(backend, cmd, timeout, working_dir, known_secret)
-            .await
+        let result = run(backend).await;
+        // A tool command that exits 0 ran through this backend's executor,
+        // which is what the check proves. So it verifies the backend too: a
+        // check that failed only because it was slow (a cold start past
+        // VERIFY_TIMEOUT) does not keep isolation off until restart.
+        if matches!(&result, Ok(r) if r.exit_code == 0 && !r.timed_out) {
+            self.record_command_ran(backend);
+        }
+        result
+    }
+
+    /// Count `backend` as verified because a command exited 0 on it, unless
+    /// the manager has switched away from it meanwhile.
+    fn record_command_ran(&self, backend: SandboxBackend) {
+        let verified = Some(Verification { backend, ran: true });
+        let mut guard = match self.verification.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if *guard == verified || self.backend() != backend {
+            return;
+        }
+        *guard = verified;
+        drop(guard);
+        tracing::info!(
+            "[SandboxManager::execute] a command ran on the {backend} sandbox; it counts as verified"
+        );
     }
 
     /// Run `cmd` on `backend`'s executor: the one dispatch shared by tool
@@ -908,6 +954,129 @@ mod tests {
         assert!(manager.ensure_ready().await.is_err());
         assert_eq!(confining(true, verified_backend(Some(&manager))), None);
         assert_eq!(verified_backend(None), None);
+    }
+
+    /// A tool call on a backend nobody has checked yet (the sandbox was
+    /// switched on after start, so warm-up did not run) checks it first, then
+    /// runs the tool command. The check is cached per backend, so the next
+    /// call does not run it again.
+    #[tokio::test]
+    async fn execute_checks_an_unchecked_backend_once() {
+        let (_dir, config) = stand_in_rootfs();
+        let manager = SandboxManager::with_config_for_test(SandboxBackend::Bwrap, config);
+        let checks = std::sync::atomic::AtomicUsize::new(0);
+        let check = || {
+            checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            manager.verify_with(|_| async { exited(0, "") })
+        };
+
+        // The tool command fails, so only the check can verify the backend.
+        let result = manager
+            .execute_with(check, |_| async { exited(2, "no hosts up") })
+            .await
+            .unwrap();
+        assert_eq!(result.exit_code, 2);
+        assert_eq!(checks.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            confining(true, verified_backend(Some(&manager))),
+            Some(SandboxBackend::Bwrap)
+        );
+
+        manager
+            .execute_with(check, |_| async { exited(2, "no hosts up") })
+            .await
+            .unwrap();
+        assert_eq!(
+            checks.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "a checked backend is not checked again"
+        );
+    }
+
+    /// A check that failed only because it was slow (a cold start past
+    /// VERIFY_TIMEOUT) is cached, so the check does not run again. A later
+    /// tool command that exits 0 ran through the same executor and verifies
+    /// the backend, so isolation is not off until restart. A command that
+    /// fails does not.
+    #[tokio::test]
+    async fn a_command_that_runs_verifies_a_backend_whose_check_failed() {
+        let (_dir, config) = stand_in_rootfs();
+        let manager = SandboxManager::with_config_for_test(SandboxBackend::Bwrap, config);
+        manager
+            .verify_with(|_| async {
+                Ok(CommandResult::timeout(
+                    String::new(),
+                    "Command timed out".into(),
+                    60_000,
+                ))
+            })
+            .await
+            .unwrap_err();
+        assert!(!manager.is_verified());
+
+        let no_check = || async { panic!("a failed check is cached, not run again") };
+
+        manager
+            .execute_with(no_check, |_| async { exited(1, "failed") })
+            .await
+            .unwrap();
+        assert!(!manager.is_verified(), "a failing command proves nothing");
+
+        manager
+            .execute_with(no_check, |_| async {
+                Ok(CommandResult::timeout(String::new(), String::new(), 1))
+            })
+            .await
+            .unwrap();
+        assert!(!manager.is_verified(), "a timed-out command proves nothing");
+
+        manager
+            .execute_with(no_check, |backend| {
+                assert_eq!(backend, SandboxBackend::Bwrap);
+                async { exited(0, "") }
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            confining(true, verified_backend(Some(&manager))),
+            Some(SandboxBackend::Bwrap)
+        );
+    }
+
+    /// A command that ran on bwrap while the manager switched to proot (the
+    /// PTY shell's EACCES fallback) proves bwrap, not proot, so it does not
+    /// verify proot, and it does not overwrite a proot verification recorded
+    /// meanwhile.
+    #[tokio::test]
+    async fn a_command_that_ran_before_a_switch_does_not_touch_the_new_backend() {
+        let (_dir, config) = stand_in_rootfs();
+        let manager = SandboxManager::with_config_for_test(SandboxBackend::Bwrap, config);
+        manager.set_verification(Some(Verification {
+            backend: SandboxBackend::Bwrap,
+            ran: false,
+        }));
+        manager
+            .execute_with(
+                || async { panic!("bwrap was checked") },
+                |backend| {
+                    assert_eq!(backend, SandboxBackend::Bwrap);
+                    manager.try_fallback_to(SandboxBackend::Proot).unwrap();
+                    assert_eq!(verified_backend(Some(&manager)), None);
+                    manager.set_verification(Some(Verification {
+                        backend: SandboxBackend::Proot,
+                        ran: true,
+                    }));
+                    async { exited(0, "") }
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(manager.backend(), SandboxBackend::Proot);
+        assert_eq!(
+            verified_backend(Some(&manager)),
+            Some(SandboxBackend::Proot),
+            "proot's own verification is kept"
+        );
     }
 
     // Ignored: this touches the network. On a host without bwrap/proot (e.g. a
