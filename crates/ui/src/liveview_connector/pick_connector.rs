@@ -69,22 +69,43 @@ pub(crate) struct PickConnector {
     pub sandbox_probe: fn() -> Option<String>,
     /// Whether the command sandbox is turned on, to tell a disabled sandbox
     /// from an unavailable one when nothing confines commands. A field so
-    /// tests can fix it; production uses `pentest_platform::is_sandbox_enabled`.
+    /// tests can fix it; production uses [`sandbox_switched_on`].
     pub sandbox_enabled_probe: fn() -> bool,
     /// What the last registration said about isolation, and the wake-up for
     /// the watcher that re-registers when the sandbox state moves away from it.
     pub isolation: IsolationAdvert,
 }
 
-/// What the last registration advertised about engagement isolation.
+/// What the last registration told Matrix about engagement isolation.
 /// `metadata()` writes it each time the SDK builds a registration, so it always
 /// matches what Matrix was last told.
 #[derive(Default)]
 pub(crate) struct IsolationAdvert {
-    advertised: std::sync::atomic::AtomicBool,
+    /// `None` before the first registration; then `Some(None)` when isolation
+    /// was advertised, or `Some(Some(blocker))` with the reason that was sent
+    /// instead. The reason is kept, not only whether isolation was on, so a
+    /// reason that changes while isolation stays off (the sandbox is turned
+    /// on but is not verified yet) also reaches Matrix.
+    sent: std::sync::Mutex<Option<Option<IsolationBlocker>>>,
     /// Woken when a tool call finds the advertised state stale, so the watcher
     /// re-registers at once instead of at its next tick.
     stale: tokio::sync::Notify,
+}
+
+impl IsolationAdvert {
+    /// What the last registration sent; see [`Self::sent`].
+    fn last_sent(&self) -> Option<Option<IsolationBlocker>> {
+        *self.sent.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn record(&self, blocker: Option<IsolationBlocker>) {
+        *self.sent.lock().unwrap_or_else(|e| e.into_inner()) = Some(blocker);
+    }
+
+    /// Whether the last registration advertised isolation.
+    fn advertised(&self) -> bool {
+        self.last_sent() == Some(None)
+    }
 }
 
 /// How often the watcher compares the sandbox state with what was advertised.
@@ -129,8 +150,10 @@ pub(crate) enum IsolationBlocker {
     /// The command sandbox is turned off (the UI toggle, or `DISABLE_SANDBOX`).
     SandboxDisabled,
     /// The sandbox is on, but no backend that confines commands to their
-    /// workspace is available (none installed, not started yet, or one that
-    /// can reach the host disk).
+    /// workspace is available: none installed, not verified yet (a command
+    /// has not run on it, see `SandboxManager::verify`), its check failed, or
+    /// one that can reach the host disk. Also a build with no command sandbox
+    /// at all (mobile), where there is no toggle to turn on.
     SandboxUnavailable,
 }
 
@@ -246,6 +269,22 @@ impl CallSlots {
     }
 }
 
+/// Whether the operator has the command sandbox switched on, for
+/// [`PickConnector::sandbox_enabled_probe`]. A build with no command sandbox
+/// (mobile) has no switch, so it counts as on: the reason sent is then
+/// `sandbox_unavailable`, not `sandbox_disabled`, which would point the
+/// operator at a toggle that does nothing there.
+pub(crate) fn sandbox_switched_on() -> bool {
+    sandbox_switch_reads_on(
+        pentest_platform::has_command_sandbox(),
+        pentest_platform::is_sandbox_enabled,
+    )
+}
+
+fn sandbox_switch_reads_on(has_command_sandbox: bool, is_enabled: fn() -> bool) -> bool {
+    !has_command_sandbox || is_enabled()
+}
+
 impl PickConnector {
     /// Why this Pick cannot keep engagements apart, or `None` when it can.
     /// Matrix runs several engagements on a Pick (Shared mode) only if it
@@ -274,23 +313,24 @@ impl PickConnector {
     /// blocker has appeared since (the sandbox was turned off or became
     /// unavailable), so Matrix may still treat this Pick as Shared.
     fn isolation_lost(&self) -> Option<IsolationBlocker> {
-        if !self
-            .isolation
-            .advertised
-            .load(std::sync::atomic::Ordering::SeqCst)
-        {
+        if !self.isolation.advertised() {
             return None;
         }
         self.isolation_blocker()
     }
 
-    /// Whether the sandbox state no longer matches what was advertised, in
-    /// either direction.
+    /// Whether the sandbox state no longer matches what Matrix was last told:
+    /// isolation turned on or off, or it stays off for a different reason
+    /// (for example the sandbox was turned on but is not verified yet, so
+    /// `sandbox_disabled` must become `sandbox_unavailable`).
     fn isolation_stale(&self) -> bool {
-        self.isolation
-            .advertised
-            .load(std::sync::atomic::Ordering::SeqCst)
-            != self.isolation_blocker().is_none()
+        let current = self.isolation_blocker();
+        match self.isolation.last_sent() {
+            // Nothing registered yet: only an isolated Pick has something to
+            // announce early; the first registration carries the reason.
+            None => current.is_none(),
+            Some(sent) => sent != current,
+        }
     }
 
     /// Re-register when the advertised isolation is stale, so Matrix sees the
@@ -487,9 +527,7 @@ impl BaseConnector for PickConnector {
         // what Matrix was last told (the SDK calls this to build every
         // registration, including a re-registration).
         let blocker = self.isolation_blocker();
-        self.isolation
-            .advertised
-            .store(blocker.is_none(), std::sync::atomic::Ordering::SeqCst);
+        self.isolation.record(blocker);
         match blocker {
             None => {
                 metadata.insert(
@@ -1944,8 +1982,8 @@ mod tests {
     /// After the sandbox goes off, tool calls are refused as busy (Matrix
     /// requeues them) until a re-registration withdraws the capability, and
     /// the re-registration carries no isolation flag. Removing the
-    /// `isolation_lost` guard, or the `advertised` store in `metadata()`,
-    /// turns this red.
+    /// `isolation_lost` guard, or the `record` call in `metadata()`, turns
+    /// this red.
     #[tokio::test]
     async fn isolation_is_withdrawn_when_the_sandbox_turns_off_after_registration() {
         switchable_probe!(SANDBOX_OFF_LATER, sandbox_off_later);
@@ -2053,6 +2091,122 @@ mod tests {
             refresh_counting(&connector, &sent).await,
             IsolationRefresh::Current
         );
+    }
+
+    /// Review of pick#657: a reason that changes while isolation stays off
+    /// must reach Matrix too. Registered with the sandbox off
+    /// (`sandbox_disabled`), the operator turns it on but no backend is
+    /// verified yet: the re-registration says `sandbox_unavailable`, so Matrix
+    /// stops telling the operator to turn on a sandbox that is already on.
+    /// Once the backend passes verification, isolation is advertised. Calls
+    /// are never refused on the way, since isolation was never claimed.
+    /// Comparing only whether isolation is on in `isolation_stale` turns this
+    /// red.
+    #[tokio::test]
+    async fn a_changed_reason_reaches_matrix_while_isolation_stays_off() {
+        switchable_probe!(SANDBOX_VERIFIED_LATER, sandbox_verified_later);
+        static SANDBOX_SWITCHED_ON: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        fn sandbox_switched_on_later() -> bool {
+            SANDBOX_SWITCHED_ON.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        // Calls that reach the tool path touch the global evidence graph.
+        let _evidence_guard = crate::session::evidence_test_lock();
+        SANDBOX_VERIFIED_LATER.store(false, std::sync::atomic::Ordering::SeqCst);
+        SANDBOX_SWITCHED_ON.store(false, std::sync::atomic::Ordering::SeqCst);
+        let mut connector = test_connector();
+        connector.sandbox_probe = sandbox_verified_later;
+        connector.sandbox_enabled_probe = sandbox_switched_on_later;
+        let sent = std::sync::atomic::AtomicUsize::new(0);
+        let blocker_of = |metadata: HashMap<String, String>| {
+            metadata
+                .get(ENGAGEMENT_ISOLATION_BLOCKER_METADATA_KEY)
+                .cloned()
+        };
+
+        assert_eq!(
+            blocker_of(connector.metadata()).as_deref(),
+            Some("sandbox_disabled")
+        );
+        assert_eq!(
+            refresh_counting(&connector, &sent).await,
+            IsolationRefresh::Current
+        );
+
+        // Turned on, not verified yet: still no isolation, a new reason.
+        SANDBOX_SWITCHED_ON.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_ne!(
+            call_echo(&connector).await["error_code"],
+            json!(BUSY_ERROR_CODE),
+            "isolation was never claimed, so nothing is refused"
+        );
+        assert_eq!(
+            refresh_counting(&connector, &sent).await,
+            IsolationRefresh::Reregistered,
+            "the off-to-unavailable change must re-register"
+        );
+        let reregistered = connector.metadata();
+        assert!(!reregistered.contains_key(ENGAGEMENT_ISOLATION_METADATA_KEY));
+        assert_eq!(
+            blocker_of(reregistered).as_deref(),
+            Some("sandbox_unavailable")
+        );
+        assert_eq!(
+            refresh_counting(&connector, &sent).await,
+            IsolationRefresh::Current
+        );
+
+        // Verification passes: isolation is advertised, the reason dropped.
+        SANDBOX_VERIFIED_LATER.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            refresh_counting(&connector, &sent).await,
+            IsolationRefresh::Reregistered
+        );
+        let isolated = connector.metadata();
+        assert_eq!(
+            isolated
+                .get(ENGAGEMENT_ISOLATION_METADATA_KEY)
+                .map(String::as_str),
+            Some(ENGAGEMENT_ISOLATION_VERSION)
+        );
+        assert_eq!(blocker_of(isolated), None);
+        assert_eq!(sent.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    /// Review of pick#657 (mobile): a build with no command sandbox has no
+    /// toggle, so it must not report `sandbox_disabled` (which tells the
+    /// operator to turn the sandbox on). Returning `is_enabled()` alone from
+    /// `sandbox_switch_reads_on` turns this red.
+    #[test]
+    fn a_build_without_a_command_sandbox_reports_it_unavailable() {
+        fn mobile_switch() -> bool {
+            sandbox_switch_reads_on(false, sandbox_off)
+        }
+        fn desktop_switch_off() -> bool {
+            sandbox_switch_reads_on(true, sandbox_off)
+        }
+        let mut connector = test_connector();
+        connector.sandbox_probe = unconfined;
+
+        connector.sandbox_enabled_probe = mobile_switch;
+        assert_eq!(
+            connector
+                .metadata()
+                .get(ENGAGEMENT_ISOLATION_BLOCKER_METADATA_KEY)
+                .map(String::as_str),
+            Some("sandbox_unavailable")
+        );
+
+        connector.sandbox_enabled_probe = desktop_switch_off;
+        assert_eq!(
+            connector
+                .metadata()
+                .get(ENGAGEMENT_ISOLATION_BLOCKER_METADATA_KEY)
+                .map(String::as_str),
+            Some("sandbox_disabled"),
+            "on desktop the toggle still decides"
+        );
+        assert!(sandbox_switch_reads_on(true, sandbox_on));
     }
 
     /// No stream or no JWT yet: nothing is sent and the advertised state stays

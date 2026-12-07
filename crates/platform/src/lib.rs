@@ -53,6 +53,12 @@ pub use desktop::{
     sandbox_available_blocking, set_use_sandbox,
 };
 
+/// Whether this build has a command sandbox at all. Desktop does; mobile
+/// does not, so there is no sandbox toggle an operator could turn on there.
+pub fn has_command_sandbox() -> bool {
+    cfg!(feature = "desktop")
+}
+
 /// Command sandboxing (bubblewrap/proot) is a desktop-only concept. On
 /// non-desktop platforms (mobile) there is no command sandbox, so report it
 /// disabled and make toggling it a no-op. Mirrors the `is_pcap_available`

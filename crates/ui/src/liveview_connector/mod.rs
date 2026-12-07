@@ -1080,7 +1080,7 @@ impl LiveViewConnector {
             budget: pentest_core::budget::SessionBudget::default_for(self.config.aggression_level),
             call_slots,
             sandbox_probe: pentest_platform::workspace_confining_sandbox,
-            sandbox_enabled_probe: pentest_platform::is_sandbox_enabled,
+            sandbox_enabled_probe: pick_connector::sandbox_switched_on,
             isolation: pick_connector::IsolationAdvert::default(),
         });
 
