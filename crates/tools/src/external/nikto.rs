@@ -10,7 +10,7 @@ use pentest_core::tools::{
     execute_timed, ParamType, PentestTool, Platform, ToolContext, ToolParam, ToolResult, ToolSchema,
 };
 use pentest_core::url_validation::{target_validation_mode, validate_url};
-use pentest_platform::{get_platform, CommandExec};
+use pentest_platform::{get_platform, CommandExec, CommandResult};
 use serde_json::{json, Value};
 use std::time::Duration;
 
@@ -151,19 +151,36 @@ impl PentestTool for NiktoTool {
                 .execute_command("nikto", &args_refs, timeout)
                 .await?;
 
-            // Nikto may return non-zero even on success, check for output
-            if result.stdout.is_empty() && !result.stderr.is_empty() {
-                return Err(pentest_core::error::Error::ToolExecution(format!(
-                    "nikto failed: {}",
-                    result.stderr
-                )));
-            }
-
-            // Parse Nikto output (JSON or plain text)
-            parse_nikto_output(&result.stdout, &target)
+            interpret_nikto_result(&result, &target, timeout)
         })
         .await
     }
+}
+
+/// Turn a nikto run into a tool result.
+///
+/// A run cut off by the time limit is a failure even when nikto printed
+/// something first (its banner, a few findings): the scan did not finish, so
+/// it must not read as "Found N vulnerabilities". The output printed before
+/// the limit goes into the error so it is not lost. A finished run fails only
+/// when it printed nothing but an error: nikto may exit non-zero on success.
+fn interpret_nikto_result(result: &CommandResult, target: &str, limit: Duration) -> Result<Value> {
+    if result.timed_out {
+        return Err(pentest_core::error::Error::ToolExecution(format!(
+            "nikto timed out after {}s; the scan of {target} did not finish. {}",
+            limit.as_secs(),
+            crate::util::partial_output_note(&result.stdout)
+        )));
+    }
+    if result.stdout.is_empty() && !result.stderr.is_empty() {
+        return Err(pentest_core::error::Error::ToolExecution(format!(
+            "nikto failed: {}",
+            result.stderr
+        )));
+    }
+
+    // Parse Nikto output (JSON or plain text)
+    parse_nikto_output(&result.stdout, target)
 }
 
 /// Parse Nikto output
@@ -211,4 +228,62 @@ fn parse_nikto_output(stdout: &str, target: &str) -> Result<Value> {
         "info_count": info_items.len(),
         "summary": format!("Found {} vulnerabilities and {} info items", vulnerabilities.len(), info_items.len()),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TARGET: &str = "http://10.0.0.5";
+    const BANNER: &str = "- Nikto v2.5.0\n+ Target IP: 10.0.0.5\n+ Server: Apache/2.4.1\n";
+
+    #[test]
+    fn a_timed_out_run_is_a_failure_even_with_output() {
+        let result = CommandResult::timeout(BANNER.into(), "Command timed out".into(), 30_000);
+        let err = interpret_nikto_result(&result, TARGET, Duration::from_secs(30))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("nikto timed out after 30s"), "{err}");
+        assert!(err.contains("did not finish"), "{err}");
+        assert!(err.contains("Server: Apache/2.4.1"), "{err}");
+    }
+
+    #[test]
+    fn a_finished_run_parses_its_output() {
+        let result = CommandResult::success(BANNER.into(), String::new(), 1, 9_000);
+        let v = interpret_nikto_result(&result, TARGET, Duration::from_secs(30)).unwrap();
+        assert_eq!(v["info_count"], 1);
+    }
+
+    #[test]
+    fn a_finished_run_with_only_an_error_is_a_failure() {
+        let result = CommandResult::success(String::new(), "boom".into(), 1, 10);
+        let err = interpret_nikto_result(&result, TARGET, Duration::from_secs(30))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("nikto failed: boom"), "{err}");
+    }
+
+    /// The case from the review of https://github.com/Strike48-public/pick/pull/664:
+    /// a `nikto` that prints its banner and then hangs past the limit. Run
+    /// through the platform's real executor, it must come back as a failure,
+    /// not "Found 0 vulnerabilities and 1 info items".
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_nikto_that_prints_then_hangs_is_a_failure() {
+        // Stand-in for nikto: print, then hang past the limit.
+        let script = "printf '+ Server: fake-nikto\\n'; exec sleep 30";
+        pentest_platform::set_use_sandbox(false);
+        let limit = Duration::from_millis(700);
+        let result = get_platform()
+            .execute_command("sh", &["-c", script], limit)
+            .await
+            .expect("a timeout is a result, not an error");
+        assert!(result.timed_out, "{result:?}");
+        assert!(result.stdout.contains("fake-nikto"), "{result:?}");
+        let err = interpret_nikto_result(&result, TARGET, limit)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("did not finish"), "{err}");
+    }
 }

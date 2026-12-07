@@ -30,12 +30,15 @@ RUN cargo build --release --locked -p pentest-headless --features pentest-platfo
 # ── Stage 4: Runtime ──────────────────────────────────────────
 FROM debian:bookworm-slim AS runtime
 
+# zstd: the command sandbox unpacks its rootfs (the pinned Arch bootstrap,
+# a .tar.zst) with GNU tar, which runs the zstd binary.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \
         libssl3 \
         libpcap0.8 \
         libcap2-bin \
         tini \
+        zstd \
     && rm -rf /var/lib/apt/lists/*
 
 # Non-root user

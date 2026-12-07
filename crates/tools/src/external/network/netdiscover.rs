@@ -55,8 +55,9 @@ fn netdiscover_args(range: Option<&str>, interface: Option<&str>, passive: bool)
 }
 
 /// One range's outcome from its command result. A timed-out run is a failed
-/// range, not "found nothing": the timeout result's stdout is empty whatever
-/// the scan saw.
+/// range, not "found nothing" and not a finished scan: its stdout holds only
+/// what netdiscover printed before the limit (often nothing in screen mode),
+/// so it is not the range's host list.
 fn range_outcome(
     result: Result<CommandResult>,
     timeout: Duration,

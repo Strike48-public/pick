@@ -1,8 +1,22 @@
 {{- if .Values.persistence.enabled -}}
+{{- $name := printf "%s-data" (include "pick-connector.fullname" .) }}
+{{- /*
+An existing claim keeps the size it has: many storage classes cannot resize a
+volume, and an upgrade that asks them to fails. persistence.size applies to
+new installs, or to existing ones with persistence.resizeExisting=true.
+lookup finds nothing under `helm template` or a client-side dry run, so those
+render persistence.size.
+*/}}
+{{- $size := .Values.persistence.size }}
+{{- if not .Values.persistence.resizeExisting }}
+{{- with lookup "v1" "PersistentVolumeClaim" .Release.Namespace $name }}
+{{- $size = dig "spec" "resources" "requests" "storage" $size . }}
+{{- end }}
+{{- end }}
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
-  name: {{ include "pick-connector.fullname" . }}-data
+  name: {{ $name }}
   labels:
     {{- include "pick-connector.labels" . | nindent 4 }}
 spec:
@@ -13,5 +27,5 @@ spec:
   {{- end }}
   resources:
     requests:
-      storage: {{ .Values.persistence.size }}
+      storage: {{ $size }}
 {{- end }}

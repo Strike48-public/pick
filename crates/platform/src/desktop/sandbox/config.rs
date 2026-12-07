@@ -36,6 +36,12 @@ pub enum SandboxError {
     #[error("WSL distro error: {0}")]
     WslDistroError(String),
 
+    /// The environment is set up, but a command run through it failed, so the
+    /// sandbox cannot run tool commands (and Pick does not claim engagement
+    /// isolation for it).
+    #[error("Sandbox cannot run commands: {0}")]
+    NotVerified(String),
+
     /// The sandbox manager's mutable state lock was poisoned by a panic in
     /// another thread. Currently unreachable (no critical section panics);
     /// surfaced instead of `unwrap()`ing so one thread's panic cannot take
