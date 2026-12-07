@@ -12,7 +12,6 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio::process::Command;
-use tokio::time::timeout;
 
 /// Global flag to control whether to use sandbox for command execution.
 /// When false, commands execute directly on the host system.
@@ -416,37 +415,23 @@ pub(crate) async fn execute_command_direct(
     #[cfg(unix)]
     let mut group_guard = child.id().map(ProcessGroupKiller::new);
 
-    match timeout(timeout_duration, super::wait_for_child_output(child)).await {
-        Ok(result) => {
+    let output = super::wait_for_child_output_within(child, timeout_duration).await?;
+    #[cfg(unix)]
+    if let Some(g) = group_guard.as_mut() {
+        if output.timed_out {
+            // Timeout: the pipeline's grandchildren outlive the SIGKILLed
+            // leader, so kill the whole group now (not just `sh`). The guard
+            // would also fire on drop, but do it explicitly so the timeout
+            // path is deterministic.
+            g.kill_now();
+        } else {
             // Child was reaped: disarm so we don't killpg a possibly-reused pgid.
-            #[cfg(unix)]
-            if let Some(g) = group_guard.as_mut() {
-                g.disarm();
-            }
-            let (stdout, stderr, exit_code) = result?;
-            Ok(CommandResult::success(
-                stdout,
-                stderr,
-                exit_code,
-                start.elapsed().as_millis() as u64,
-            ))
-        }
-        Err(_) => {
-            // Timeout: the pipeline's grandchildren outlive the SIGKILLed leader,
-            // so kill the whole group now (not just `sh`). The guard would also
-            // fire on drop, but do it explicitly so the timeout path is
-            // deterministic, then disarm.
-            #[cfg(unix)]
-            if let Some(g) = group_guard.as_mut() {
-                g.kill_now();
-            }
-            Ok(CommandResult::timeout(
-                String::new(),
-                "Command timed out".to_string(),
-                start.elapsed().as_millis() as u64,
-            ))
+            g.disarm();
         }
     }
+    // A timed-out run keeps what the command printed before the limit
+    // (`wait_for_child_output_within`), flagged `timed_out`.
+    Ok(output.into_result(start))
 }
 
 /// RAII guard that SIGKILLs a child's entire process group on drop.
@@ -458,8 +443,9 @@ pub(crate) async fn execute_command_direct(
 /// (leader-only) leaves behind on job-cancel or timeout (Strike48/matrix#4684).
 ///
 /// Safety against killing an unrelated group: the guard is disarmed the moment
-/// the child is observed to exit (reaped by `wait_for_child_output`). It only
-/// ever signals while the child has NOT been reaped, so the pid/pgid cannot yet
+/// the child is observed to exit (reaped by `wait_for_child_output_within`,
+/// which returns `timed_out: false` only after reaping it). It only ever
+/// signals while the child has NOT been reaped, so the pid/pgid cannot yet
 /// have been recycled by the kernel for an unrelated process group.
 #[cfg(unix)]
 struct ProcessGroupKiller {
@@ -748,6 +734,43 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         assert!(gone, "the process must not outlive its cancelled job");
+    }
+
+    /// A command that runs past its time limit returns what it printed before
+    /// the limit, flagged `timed_out`, and its process is killed: a scanner
+    /// that streams findings (nuclei's JSONL) keeps the findings it reported
+    /// instead of losing them all to "Command timed out".
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_timed_out_command_returns_its_partial_output() {
+        let secs = format!("{}", 815_000 + std::process::id());
+        let line = format!("echo first-finding; echo working >&2; sleep {secs}");
+        let args = ["-c", line.as_str()];
+        let result = execute_command_direct("sh", &args, Duration::from_millis(500), None)
+            .await
+            .expect("a timeout is a result, not an error");
+        assert!(result.timed_out);
+        assert_eq!(result.exit_code, -1);
+        assert_eq!(result.stdout, "first-finding\n");
+        assert!(
+            result.stderr.starts_with("working\n"),
+            "{:?}",
+            result.stderr
+        );
+        assert!(
+            result.stderr.ends_with("Command timed out"),
+            "{:?}",
+            result.stderr
+        );
+        let mut gone = false;
+        for _ in 0..30 {
+            if !sleep_alive(&secs) {
+                gone = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(gone, "the timed-out command's process must be killed");
     }
 
     /// True while a live (non-zombie) process whose command line ends with

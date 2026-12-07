@@ -213,39 +213,25 @@ impl BwrapExecutor {
         command.kill_on_drop(true);
         let child = command.spawn().map_err(SandboxError::Io)?;
 
-        // Wait with timeout
-        match tokio::time::timeout(timeout, crate::desktop::wait_for_child_output(child)).await {
-            Ok(result) => {
-                let (stdout, stderr, exit_code) = result?;
-                // Redact captured child output before logging (pick#335 review:
-                // on an identity run curl -v reflects the injected Authorization
-                // header into stderr, landing in the same sinks as argv logs).
-                let stdout_head = &stdout[..stdout.len().min(500)];
-                let stderr_head = &stderr[..stderr.len().min(500)];
-                tracing::info!(
-                    "[bwrap::execute] exit_code={} stdout_len={} stderr_len={} stdout={:?} stderr={:?}",
-                    exit_code,
-                    stdout.len(),
-                    stderr.len(),
-                    pentest_core::provenance::redact_arg(stdout_head, known_secret),
-                    pentest_core::provenance::redact_arg(stderr_head, known_secret),
-                );
-                Ok(CommandResult::success(
-                    stdout,
-                    stderr,
-                    exit_code,
-                    start.elapsed().as_millis() as u64,
-                ))
-            }
-            Err(_) => {
-                // Timeout - process will be killed due to die-with-parent
-                Ok(CommandResult::timeout(
-                    String::new(),
-                    "Command timed out".to_string(),
-                    start.elapsed().as_millis() as u64,
-                ))
-            }
-        }
+        // Wait with timeout. A timed-out run keeps what it printed before the
+        // limit, flagged `timed_out`; the process dies with its parent
+        // (`--die-with-parent`) when the child handle is dropped.
+        let output = crate::desktop::wait_for_child_output_within(child, timeout).await?;
+        // Redact captured child output before logging (pick#335 review:
+        // on an identity run curl -v reflects the injected Authorization
+        // header into stderr, landing in the same sinks as argv logs).
+        let stdout_head = &output.stdout[..output.stdout.floor_char_boundary(500)];
+        let stderr_head = &output.stderr[..output.stderr.floor_char_boundary(500)];
+        tracing::info!(
+            "[bwrap::execute] exit_code={} timed_out={} stdout_len={} stderr_len={} stdout={:?} stderr={:?}",
+            output.exit_code,
+            output.timed_out,
+            output.stdout.len(),
+            output.stderr.len(),
+            pentest_core::provenance::redact_arg(stdout_head, known_secret),
+            pentest_core::provenance::redact_arg(stderr_head, known_secret),
+        );
+        Ok(output.into_result(start))
     }
 }
 

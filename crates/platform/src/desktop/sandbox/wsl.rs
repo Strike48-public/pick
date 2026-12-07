@@ -569,33 +569,19 @@ impl WslExecutor {
         command.kill_on_drop(true);
         let child = command.spawn().map_err(SandboxError::Io)?;
 
-        // Wait with timeout
-        match tokio::time::timeout(timeout, crate::desktop::wait_for_child_output(child)).await {
-            Ok(result) => {
-                let (stdout, stderr, exit_code) = result?;
-                Ok(CommandResult::success(
-                    stdout,
-                    stderr,
-                    exit_code,
-                    start.elapsed().as_millis() as u64,
-                ))
-            }
-            Err(_) => {
-                // Timeout — terminate the distro to kill the running command
-                let _ = Command::new("wsl.exe")
-                    .args(["--terminate", distro_name])
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status()
-                    .await;
-
-                Ok(CommandResult::timeout(
-                    String::new(),
-                    "Command timed out".to_string(),
-                    start.elapsed().as_millis() as u64,
-                ))
-            }
+        // Wait with timeout. A timed-out run keeps what it printed before the
+        // limit, flagged `timed_out`.
+        let output = crate::desktop::wait_for_child_output_within(child, timeout).await?;
+        if output.timed_out {
+            // Timeout — terminate the distro to kill the running command
+            let _ = Command::new("wsl.exe")
+                .args(["--terminate", distro_name])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
         }
+        Ok(output.into_result(start))
     }
 
     /// Convert a Windows path (e.g. `C:\Users\foo`) to a WSL path (`/mnt/c/Users/foo`).
