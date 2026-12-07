@@ -39,7 +39,7 @@ spec:
               value: /data/connector
             - name: RUST_LOG
               value: {{ .Values.pick.logLevel | quote }}
-            {{- if not .Values.pick.sandbox.enabled }}
+            {{- if not (dig "sandbox" "enabled" true .Values.pick) }}
             - name: DISABLE_SANDBOX
               value: "true"
             {{- end }}

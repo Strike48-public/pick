@@ -37,10 +37,27 @@ strikehub:
 # sandbox's rootfs when the sandbox is on (pick.sandbox.enabled): Pick keeps
 # it under HOME (/data/connector), and setting it up takes about 770 MB. Keep
 # the size well above that, or turn the sandbox off.
+#
+# Upgrades: `size` applies to new installs. An upgrade keeps the size of the
+# existing claim, because many storage classes cannot resize a volume and the
+# upgrade would fail. An install made with the old 256Mi default therefore
+# stays at 256Mi, which cannot hold the sandbox rootfs. Do one of:
+#   - set pick.sandbox.enabled=false, or
+#   - on a storage class that can resize (allowVolumeExpansion: true), set
+#     resizeExisting=true to grow the claim to `size`, or
+#   - scale the deployment to 0, delete the claim (this deletes the saved
+#     credentials and settings), and upgrade again, which creates it at `size`.
+# The existing claim is found with `lookup`, which needs cluster access:
+# `helm template`, a client-side dry run, and tools that render with
+# `helm template` (such as Argo CD) always render `size`. There, set `size`
+# to the existing claim's size, or use one of the options above.
 persistence:
   enabled: false
   storageClass: ""
   size: 2Gi
+  # Set to true to resize an existing claim to `size` on upgrade. Only for a
+  # storage class that can resize volumes.
+  resizeExisting: false
   accessModes:
     - ReadWriteOnce
 
