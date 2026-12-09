@@ -131,8 +131,14 @@ pub struct SettingsFacts {
 
 impl SettingsFacts {
     pub fn from_settings(settings: &AppSettings) -> Self {
+        let saved = settings.shell_mode;
+        let effective = crate::shell_mode::effective_shell_mode(saved);
         Self {
-            shell_mode: format!("{:?}", settings.shell_mode),
+            shell_mode: if effective == saved {
+                format!("{saved:?}")
+            } else {
+                format!("{saved:?} (running {effective:?}: no sandbox backend)")
+            },
             auto_connect: settings.auto_connect,
             telemetry_enabled: settings.telemetry_enabled,
             easy_mode: settings.easy_mode,

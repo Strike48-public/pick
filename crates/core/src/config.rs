@@ -883,10 +883,11 @@ pub fn resolve_easy_mode(settings_easy_mode: Option<bool>, app_default: bool) ->
 ///  2. Backend reality: a sandbox mode (`Proot`) is only viable when a sandbox
 ///     backend is available. When `sandbox_available` is false (e.g. macOS
 ///     without Docker, Windows without WSL), coerce to `Native` — trying to run
-///     every command in a sandbox that doesn't exist fails the whole scan. The
-///     user can re-enable sandboxing from Settings once a backend appears.
+///     every command in a sandbox that doesn't exist fails the whole scan.
 ///
-/// Pure so it can be unit-tested; `connector_app` calls it at startup.
+/// Pure so it can be unit-tested. Startup code calls it through
+/// [`crate::shell_mode::apply_startup_shell_mode`], which never saves the
+/// second step's result.
 pub fn resolve_shell_mode(
     persisted: ShellMode,
     default_proot: bool,

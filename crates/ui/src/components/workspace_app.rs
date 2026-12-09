@@ -287,25 +287,16 @@ pub fn WorkspaceApp() -> Element {
     let mut settings = use_signal(move || {
         let mut s = load_settings();
         // Never start in a sandbox mode that can't run (e.g. macOS without Docker,
-        // Windows without WSL): coerce Proot -> Native so scans don't fail every
-        // command. The toggle lets the user re-enable it once a backend exists.
-        let resolved =
-            pentest_core::config::resolve_shell_mode(s.shell_mode, false, false, has_sandbox);
-        if resolved != s.shell_mode {
-            tracing::info!(
-                "[WorkspaceApp] startup shell mode {:?} -> {:?} (sandbox_available={})",
-                s.shell_mode,
-                resolved,
-                has_sandbox
-            );
-            s.shell_mode = resolved;
-        }
+        // Windows without WSL): run as Native so scans don't fail every command.
+        // Only this session does; the saved mode stays as the user left it.
+        let _effective =
+            pentest_core::shell_mode::apply_startup_shell_mode(&mut s, false, has_sandbox);
         let _ = save_settings(&s);
         #[cfg(all(
             feature = "shell-ws",
             not(any(target_os = "android", target_os = "ios"))
         ))]
-        pentest_platform::set_use_sandbox(s.shell_mode == ShellMode::Proot);
+        pentest_platform::set_use_sandbox(_effective == ShellMode::Proot);
         s
     });
 
@@ -579,10 +570,10 @@ pub fn WorkspaceApp() -> Element {
                 // Docker). Thread the real probe result, mode, and a persisting
                 // handler through.
                 sandbox_available: sandbox_available(),
-                shell_mode: settings.read().shell_mode,
+                shell_mode: pentest_core::shell_mode::effective_shell_mode(settings.read().shell_mode),
                 on_shell_mode_change: move |mode: ShellMode| {
                     let mut s = settings.write();
-                    s.shell_mode = mode;
+                    pentest_core::shell_mode::choose_shell_mode(&mut s, mode);
                     let _ = save_settings(&s);
                     #[cfg(all(feature = "shell-ws", not(any(target_os = "android", target_os = "ios"))))]
                     pentest_platform::set_use_sandbox(mode == ShellMode::Proot);
@@ -693,10 +684,10 @@ pub fn WorkspaceApp() -> Element {
                                 });
                             }
                         },
-                        shell_mode: settings.read().shell_mode,
+                        shell_mode: pentest_core::shell_mode::effective_shell_mode(settings.read().shell_mode),
                         on_shell_mode_change: move |mode: ShellMode| {
                             let mut s = settings.write();
-                            s.shell_mode = mode;
+                            pentest_core::shell_mode::choose_shell_mode(&mut s, mode);
                             let _ = save_settings(&s);
                             #[cfg(all(feature = "shell-ws", not(any(target_os = "android", target_os = "ios"))))]
                             pentest_platform::set_use_sandbox(mode == ShellMode::Proot);
