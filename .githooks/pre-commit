@@ -24,10 +24,25 @@ if [[ -x "$SCANNER" ]]; then
     )"
 
     if [[ -n "$added_lines" ]]; then
-        if ! printf '%s\n' "$added_lines" | "$SCANNER" >&2; then
+        # Exit 1 = names found; 2 = no name list (nothing was scanned); other
+        # non-zero = the scanner itself failed. Each blocks with its own message.
+        pii_rc=0
+        printf '%s\n' "$added_lines" | "$SCANNER" >&2 || pii_rc=$?
+        if [[ $pii_rc -eq 1 ]]; then
             echo "" >&2
             echo "Commit blocked: customer names (PII) found in staged changes." >&2
             echo "Remove the customer names above and retry, or bypass with --no-verify (not recommended)." >&2
+            exit 1
+        elif [[ $pii_rc -eq 2 ]]; then
+            echo "" >&2
+            echo "Commit blocked: no PII name list available; run \`just pii-pull\` (needs dev-secrets access)" >&2
+            echo "to fetch the shared list, then retry. The staged changes were NOT scanned;" >&2
+            echo "do not bypass this hook. See scripts/check-pii.sh for other ways to supply the list." >&2
+            exit 1
+        elif [[ $pii_rc -ne 0 ]]; then
+            echo "" >&2
+            echo "Commit blocked: the PII scanner failed (exit $pii_rc), so the staged changes were not scanned." >&2
+            echo "Fix the error above and retry." >&2
             exit 1
         fi
     fi
