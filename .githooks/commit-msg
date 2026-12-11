@@ -17,4 +17,13 @@ if ! "$SCANNER" "$MSG_FILE" >&2; then
     exit 1
 fi
 
+TENANT_SCANNER="$REPO_ROOT/scripts/check-tenant-ids.sh"
+if [[ ! -x "$TENANT_SCANNER" ]]; then
+    echo "warning: $TENANT_SCANNER not found or not executable, skipping tenant-ID check" >&2
+elif ! "$TENANT_SCANNER" "$MSG_FILE" >&2; then
+    echo "" >&2
+    echo "Commit blocked: customer tenant ID found in commit message (or the scan failed)." >&2
+    exit 1
+fi
+
 exit 0
