@@ -1070,8 +1070,9 @@ build-android:
     fi
 
     # Dev-only: bake MATRIX_TLS_INSECURE so a debug build can talk to a *.test
-    # server with a self-signed / private-CA cert (main.rs reads it via
-    # option_env! -> client uses danger_accept_invalid_certs). Without it, HTTPS
+    # server with a self-signed / private-CA cert (crates/core/src/matrix/tls.rs
+    # reads it, in debug builds only, and the clients then use
+    # danger_accept_invalid_certs). Without it, HTTPS
     # to plg.strike48.test fails with "certificate verify failed" and the app
     # shows "Connection failed". NEVER set this for a release/store build — real
     # hosts (studio.strike48.com) have valid certs.
