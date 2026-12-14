@@ -34,25 +34,6 @@ use messages::MessageList;
 pub use render::format_relative_time;
 use render::{CHART_PROCESSOR_JS, UTILS_JS};
 
-/// Resolve the dev TLS-insecure flag the same way the rest of the app does
-/// (`liveview_connector::token_refresh::build_http_client` and
-/// `pentest_core::matrix::insecure_tls`): BUILD-time `option_env!` first — the
-/// only source that reaches the mobile apps, which have no runtime environment —
-/// then the RUNTIME env for desktop/dev/headless.
-fn subscription_insecure_tls() -> bool {
-    let truthy = |v: &str| v == "true" || v == "1";
-    option_env!("MATRIX_TLS_INSECURE")
-        .or(option_env!("MATRIX_INSECURE"))
-        .map(truthy)
-        .filter(|&b| b)
-        .unwrap_or_else(|| {
-            std::env::var("MATRIX_TLS_INSECURE")
-                .or_else(|_| std::env::var("MATRIX_INSECURE"))
-                .map(|v| truthy(&v))
-                .unwrap_or(false)
-        })
-}
-
 /// Bump the shared conversation-refresh trigger so the sidebar re-fetches its
 /// recent-conversations list. `Signal` is `Copy`, so callers pass it by value
 /// (including from inside spawned tasks). Only the *change* matters, so we wrap
@@ -1078,7 +1059,7 @@ pub fn ChatPanel(props: ChatPanelProps) -> Element {
                 // token; `insecure_tls` matches the rest of the app's dev flag.
                 let token_fn: Arc<dyn Fn() -> String + Send + Sync> =
                     Arc::new(crate::session::get_auth_token);
-                let insecure = subscription_insecure_tls();
+                let insecure = pentest_core::matrix::insecure_tls();
                 // When embedded in StrikeHub, the proxy advertises the socket URL
                 // to dial (window.__MATRIX_WS_URL__); standalone this is None and
                 // the URL is derived from api_url.
