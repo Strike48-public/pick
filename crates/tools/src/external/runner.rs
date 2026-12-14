@@ -142,6 +142,20 @@ impl Default for CommandBuilder {
     }
 }
 
+/// Best human-readable reason from a failed tool run: stderr first, then
+/// stdout, because some tools print their errors there.
+pub(crate) fn failure_detail(stdout: &str, stderr: &str) -> String {
+    let parts: Vec<&str> = [stderr.trim(), stdout.trim()]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.is_empty() {
+        "no output".to_string()
+    } else {
+        parts.join(" | ")
+    }
+}
+
 /// Execute a command and return the result with error handling
 pub async fn execute_tool(
     platform: &impl CommandExec,
