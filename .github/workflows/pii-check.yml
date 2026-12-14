@@ -88,3 +88,55 @@ jobs:
           git diff "$BASE_SHA..$HEAD_SHA" -- . ':!scripts/check-pii.sh' ':!scripts/check-pii.test.sh' ':!.github/workflows/pii-check.yml' \
             | grep -E '^\+[^+]' \
             | scripts/check-pii.sh
+
+  # Customer tenant IDs (<region>-prd-c-<name>) have a fixed format that is not
+  # secret, so this scan needs no secret and runs on every PR, forks included.
+  tenant-ids:
+    name: Scan for customer tenant IDs
+    runs-on: ubuntu-latest
+    env:
+      # On a hit print only the location, never the tenant ID.
+      PII_REDACT: '1'
+    # An explicit shell adds pipefail, which the default 'bash -e' lacks.
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run tenant-ID scanner regression tests
+        run: bash scripts/check-tenant-ids.test.sh
+
+      - name: Check PR title and branch name
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+        run: printf '%s\n%s\n' "$PR_TITLE" "$HEAD_REF" | bash scripts/check-tenant-ids.sh
+
+      - name: Check PR body
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: printf '%s\n' "${PR_BODY:-}" | bash scripts/check-tenant-ids.sh
+
+      # Each git command writes to a file first, so a git failure fails the
+      # step instead of handing the scanner empty input.
+      - name: Check commit messages
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          git log --format='%H%n%s%n%b%n---' "$BASE_SHA..$HEAD_SHA" > "$RUNNER_TEMP/commits.txt"
+          bash scripts/check-tenant-ids.sh < "$RUNNER_TEMP/commits.txt"
+
+      - name: Check what the PR adds (lines and file names)
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          # --text and the --no-* flags keep .gitattributes and config from
+          # hiding added lines. Removed lines are not scanned, so deleting a
+          # tenant ID is never blocked.
+          git diff --text --no-color --no-ext-diff --no-textconv "$BASE_SHA..$HEAD_SHA" > "$RUNNER_TEMP/pr.diff"
+          bash scripts/check-tenant-ids.sh --diff < "$RUNNER_TEMP/pr.diff"
