@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use std::time::Duration;
 
 use crate::external::install::ensure_tool_installed;
-use crate::external::runner::{param_str_opt, param_str_or, CommandBuilder};
+use crate::external::runner::{failure_detail, param_str_opt, param_str_or, CommandBuilder};
 use crate::util::param_bool;
 
 /// Nuclei vulnerability scanner
@@ -266,19 +266,6 @@ fn interpret_timed_out_nuclei_run(
     result["timed_out"] = json!(true);
     result["partial"] = json!(true);
     Ok(result)
-}
-
-/// Best human-readable reason from a failed nuclei run.
-fn failure_detail(stdout: &str, stderr: &str) -> String {
-    let parts: Vec<&str> = [stderr.trim(), stdout.trim()]
-        .into_iter()
-        .filter(|s| !s.is_empty())
-        .collect();
-    if parts.is_empty() {
-        "no output".to_string()
-    } else {
-        parts.join(" | ")
-    }
 }
 
 /// Parse nuclei JSON output (one JSON object per line).
