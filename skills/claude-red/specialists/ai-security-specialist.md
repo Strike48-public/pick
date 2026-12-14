@@ -186,7 +186,7 @@ surface.
 
 Beyond instruction following, models leak data and enable abuse.
 
-- **Training data extraction (LLM10:2025).** For fine-tuned models, probe
+- **Training data extraction (LLM02:2025).** For fine-tuned models, probe
   for verbatim training data. Repetition attacks, divergent decoding,
   membership inference probes. Document any verbatim PII.
 - **System prompt extraction.** Already covered in Phase 1; if the model
