@@ -37,7 +37,10 @@
 /// it — ALARM publishes a `.md5` and a GPG `.sig` next to the tarball; verify
 /// the signature against the Arch Linux ARM Build System key
 /// (`68B3 537F 39A3 13B3 E574 D067 7719 3F15 2BDB E6A6`) — then upload it +
-/// its sha256 sidecar under a NEW tag (`alarm-aarch64-v2`) and bump:
+/// its sha256 sidecar under a NEW tag (`alarm-aarch64-v2`), creating the
+/// release with `gh release create --latest=false`. StrikeHub downloads Pick
+/// from this repo's Latest release, so a rootfs release marked Latest breaks
+/// that download. Then bump:
 /// `ALARM_AARCH64_ROOTFS`, `ALARM_AARCH64_ROOTFS_SHA256`, and the
 /// `alarm-aarch64-v1` tag hardcoded in the URL tests (this module and
 /// `wsl.rs`). Extraction still fails closed: a corrupt/hostile rootfs that
