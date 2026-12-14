@@ -24,7 +24,7 @@ pub(crate) fn spawn_token_refresh(api_base: String) {
     }
     tokio::spawn(async move {
         tracing::info!("Session token refresh loop started");
-        let client = build_http_client();
+        let client = pentest_core::matrix::studio_client();
         loop {
             let token = crate::session::get_auth_token();
             if token.is_empty() {
@@ -132,13 +132,4 @@ fn parse_token_remaining_secs(token: &str) -> Option<i64> {
     let exp = claims.get("exp")?.as_i64()?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs() as i64;
     Some(exp - now)
-}
-
-/// Build a reqwest client with the shared TLS setting
-/// ([`pentest_core::matrix::insecure_tls`]).
-fn build_http_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .danger_accept_invalid_certs(pentest_core::matrix::insecure_tls())
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
 }

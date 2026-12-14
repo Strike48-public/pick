@@ -33,7 +33,7 @@ pub use stream_apply::{apply_event, ApplyOutcome};
 pub use subscription::{
     subscribe_conversation, AbortOnDrop, ConnectionState, ConversationSubscription,
 };
-pub use tls::{baked_tls_insecure, insecure_tls};
+pub use tls::{baked_tls_insecure, insecure_tls, studio_client, studio_client_builder};
 pub use types::*;
 
 /// Strip trailing slashes from a URL.

@@ -242,10 +242,7 @@ async fn connect_and_run(
     let token = token_fn();
     let url = resolve_ws_url(api_url, ws_url_override, &token);
 
-    let connector = match native_tls::TlsConnector::builder()
-        .danger_accept_invalid_certs(insecure_tls)
-        .build()
-    {
+    let connector = match super::tls::studio_ws_connector(insecure_tls) {
         Ok(tls) => tokio_tungstenite::Connector::NativeTls(tls),
         Err(e) => {
             tracing::warn!("subscription: failed to build TLS connector: {e}");

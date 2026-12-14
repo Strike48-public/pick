@@ -79,3 +79,8 @@ sha2 = { workspace = true }
 # `test-util` (for `tokio::time::pause`/`start_paused`) is NOT part of tokio's
 # `full` feature, so enable it here for deterministic time in async tests.
 tokio = { workspace = true, features = ["test-util"] }
+
+# Private CA and TLS server for tests/studio_private_ca.rs (already in the lock
+# graph through native-tls on Linux).
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+openssl = "0.10"

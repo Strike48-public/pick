@@ -126,13 +126,9 @@ fn derive_ws_host(api_url: &str) -> (String, bool) {
 
 #[cfg(feature = "browser-auth")]
 fn http_client() -> anyhow::Result<reqwest::Client> {
-    // The shared resolver, so a self-signed Studio that browser login just
-    // succeeded against is also accepted here.
-    let insecure = crate::matrix::insecure_tls();
     // Propagate builder failure rather than silently falling back to a default
-    // client that would drop the TLS-insecure setting and the 15s timeout.
-    reqwest::Client::builder()
-        .danger_accept_invalid_certs(insecure)
+    // client that would drop the TLS settings and the 15s timeout.
+    crate::matrix::studio_client_builder()
         .timeout(std::time::Duration::from_secs(15))
         .build()
         .context("failed to build HTTP client for onboarding")
