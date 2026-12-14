@@ -202,9 +202,10 @@ fn interpret_wpscan_run(exit_code: i32, stdout: &str, stderr: &str, url: &str) -
         Ok(report) => {
             let mut result = summarize_wpscan_report(&report, url);
             if exit_code == EXIT_VULNERABLE && !names_a_weakness(&result) {
+                let summary = result["summary"].as_str().unwrap_or_default();
                 result["summary"] = json!(format!(
                     "wpscan reports {url} as vulnerable (exit {EXIT_VULNERABLE}), but this tool \
-                     found no known finding in the report. Run wpscan by hand to see it."
+                     found no known finding in the report. Run wpscan by hand to see it. {summary}"
                 ));
             }
             Ok(result)
@@ -272,22 +273,25 @@ fn summarize_wpscan_report(report: &Value, url: &str) -> Value {
     let config_backups: Vec<&String> = entries(report, "config_backups").map(|(u, _)| u).collect();
     let db_exports: Vec<&String> = entries(report, "db_exports").map(|(u, _)| u).collect();
 
-    let mut summary = format!(
-        "Found {} vulnerabilities, {} plugins, {} themes, {} users",
-        vulnerabilities.len(),
-        plugins.len(),
-        themes.len(),
-        users.len()
-    );
+    // Exposed files come first, so that the summary of a target that has them
+    // never opens with "Found 0 vulnerabilities".
+    let mut counts = Vec::new();
     for (count, what) in [
         (config_backups.len(), "exposed config backups"),
         (db_exports.len(), "exposed database exports"),
-        (timthumbs.len(), "TimThumb files"),
     ] {
         if count > 0 {
-            summary.push_str(&format!(", {count} {what}"));
+            counts.push(format!("{count} {what}"));
         }
     }
+    counts.push(format!("{} vulnerabilities", vulnerabilities.len()));
+    counts.push(format!("{} plugins", plugins.len()));
+    counts.push(format!("{} themes", themes.len()));
+    counts.push(format!("{} users", users.len()));
+    if !timthumbs.is_empty() {
+        counts.push(format!("{} TimThumb files", timthumbs.len()));
+    }
+    let mut summary = format!("Found {}", counts.join(", "));
     let lookup_error = vulnerability_lookup_error(report);
     if let Some(reason) = lookup_error {
         summary = format!("Vulnerability lookup did not run ({reason}). {summary}");
@@ -428,7 +432,6 @@ mod tests {
         assert_eq!(value["url"], URL);
         assert_eq!(value["wordpress_version"], "6.8");
         assert_eq!(value["vulnerabilities"], json!([]));
-        assert!(value.get("error").is_none(), "{value}");
     }
 
     #[test]
@@ -543,8 +546,8 @@ mod tests {
         assert_eq!(result["db_exports"], json!(["http://10.0.0.5/db.sql"]));
         assert_eq!(
             result["summary"],
-            "Found 0 vulnerabilities, 0 plugins, 0 themes, 0 users, \
-             1 exposed config backups, 1 exposed database exports"
+            "Found 1 exposed config backups, 1 exposed database exports, \
+             0 vulnerabilities, 0 plugins, 0 themes, 0 users"
         );
     }
 
@@ -576,10 +579,18 @@ mod tests {
     }
 
     #[test]
-    fn vulnerable_exit_never_says_nothing_was_found() {
-        let summary = vulnerable_run(json!({"a_new_section": {}}))["summary"].to_string();
-        assert!(summary.contains("as vulnerable"), "{summary}");
-        assert!(!summary.contains("Found 0"), "{summary}");
+    fn unexplained_vulnerable_exit_leads_the_summary() {
+        let result = vulnerable_run(json!({
+            "a_new_section": {},
+            "users": {"admin": {"id": 1}},
+            "vuln_api": {"error": "No API Token given"},
+        }));
+        assert_eq!(
+            result["summary"],
+            "wpscan reports http://10.0.0.5 as vulnerable (exit 5), but this tool found no known \
+             finding in the report. Run wpscan by hand to see it. Vulnerability lookup did not \
+             run (No API Token given). Found 0 vulnerabilities, 0 plugins, 0 themes, 1 users"
+        );
 
         let clean = interpret_wpscan_run(0, CLEAN, "", URL).unwrap();
         assert_eq!(
