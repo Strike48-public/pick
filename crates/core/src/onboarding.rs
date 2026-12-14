@@ -126,14 +126,9 @@ fn derive_ws_host(api_url: &str) -> (String, bool) {
 
 #[cfg(feature = "browser-auth")]
 fn http_client() -> anyhow::Result<reqwest::Client> {
-    // Honor both carriers, matching the canonical client (`matrix/client.rs`)
-    // and the browser-login step (`matrix/auth.rs` reads `MATRIX_INSECURE`); a
-    // single-var check here would fail TLS on a self-signed Studio that login
-    // just succeeded against.
-    let insecure = std::env::var("MATRIX_TLS_INSECURE")
-        .or_else(|_| std::env::var("MATRIX_INSECURE"))
-        .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
-        .unwrap_or(false);
+    // The shared resolver, so a self-signed Studio that browser login just
+    // succeeded against is also accepted here.
+    let insecure = crate::matrix::insecure_tls();
     // Propagate builder failure rather than silently falling back to a default
     // client that would drop the TLS-insecure setting and the 15s timeout.
     reqwest::Client::builder()

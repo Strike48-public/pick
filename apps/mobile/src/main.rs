@@ -42,10 +42,9 @@ fn main() {
         // see it. Mobile apps have no runtime environment, so without this the
         // SDK's register-with-ott call verify-fails against the local mkcert dev
         // cluster ("error sending request"), even though our own baked reqwest
-        // clients (GraphQL, pre-approve) succeed. `option_env!` is None in a
-        // release build that didn't set it, so this is a no-op in production and
-        // cannot ship an insecure default.
-        if let Some(v) = option_env!("MATRIX_TLS_INSECURE") {
+        // clients (GraphQL, pre-approve) succeed. Always `None` in a release
+        // build, even one compiled with the variable set.
+        if let Some(v) = pentest_core::matrix::baked_tls_insecure() {
             if !v.is_empty() && std::env::var_os("MATRIX_TLS_INSECURE").is_none() {
                 std::env::set_var("MATRIX_TLS_INSECURE", v);
             }

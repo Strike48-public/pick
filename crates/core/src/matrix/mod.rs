@@ -13,6 +13,7 @@ pub mod pre_approval;
 pub mod report_meta;
 pub mod stream_apply;
 pub mod subscription;
+mod tls;
 mod types;
 
 pub use agent_defaults::default_pentest_agent_input;
@@ -32,40 +33,10 @@ pub use stream_apply::{apply_event, ApplyOutcome};
 pub use subscription::{
     subscribe_conversation, AbortOnDrop, ConnectionState, ConversationSubscription,
 };
+pub use tls::{baked_tls_insecure, insecure_tls};
 pub use types::*;
 
 /// Strip trailing slashes from a URL.
 pub(crate) fn normalize_url(url: &str) -> &str {
     url.trim_end_matches('/')
-}
-
-/// Whether to skip TLS cert verification (DEV ONLY, for the local mkcert dev
-/// cluster's self-signed chain). In DEBUG builds it is resolved at BUILD time
-/// via `option_env!` first — the only source that reaches the mobile apps, which
-/// have no runtime environment — then the RUNTIME env for desktop/dev/headless.
-/// reqwest uses OpenSSL, which does NOT consult Android's system trust store, so
-/// a device CA install can't help it; this flag is the dev path.
-///
-/// The build-time `option_env!` bake is gated to `#[cfg(debug_assertions)]`:
-/// baking cert-skip into a RELEASE binary would ship a connector that
-/// permanently trusts forged certs with no runtime override — a standing MITM
-/// exposure of the bearer token/OTT. Release builds honor ONLY the runtime env
-/// (which an operator sets deliberately), so a release build never silently
-/// trusts bad certs just because it was compiled in an insecure-dev environment.
-///
-/// Shared by every reqwest client in this module (GraphQL, pre-approval) so they
-/// resolve TLS trust identically — a per-client copy that read only the runtime
-/// env would silently verify-fail on mobile, where that env is always empty.
-pub(crate) fn insecure_tls() -> bool {
-    let truthy = |v: &str| v == "1" || v == "true";
-    #[cfg(debug_assertions)]
-    if let Some(v) = option_env!("MATRIX_TLS_INSECURE").or(option_env!("MATRIX_INSECURE")) {
-        if truthy(v) {
-            return true;
-        }
-    }
-    std::env::var("MATRIX_TLS_INSECURE")
-        .or_else(|_| std::env::var("MATRIX_INSECURE"))
-        .map(|v| truthy(&v))
-        .unwrap_or(false)
 }
