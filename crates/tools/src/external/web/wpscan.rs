@@ -199,7 +199,16 @@ fn interpret_wpscan_run(exit_code: i32, stdout: &str, stderr: &str, url: &str) -
     }
 
     match report {
-        Ok(report) => Ok(summarize_wpscan_report(&report, url)),
+        Ok(report) => {
+            let mut result = summarize_wpscan_report(&report, url);
+            if exit_code == EXIT_VULNERABLE && !names_a_weakness(&result) {
+                result["summary"] = json!(format!(
+                    "wpscan reports {url} as vulnerable (exit {EXIT_VULNERABLE}), but this tool \
+                     found no known finding in the report. Run wpscan by hand to see it."
+                ));
+            }
+            Ok(result)
+        }
         Err(e) => Err(Error::ToolExecution(format!(
             "wpscan exited {exit_code} without a readable JSON report ({e}): {}",
             truncate_excerpt(&failure_detail(stdout, stderr))
@@ -207,73 +216,82 @@ fn interpret_wpscan_run(exit_code: i32, stdout: &str, stderr: &str, url: &str) -
     }
 }
 
+/// Whether the result holds something that makes wpscan call a target vulnerable.
+fn names_a_weakness(result: &Value) -> bool {
+    ["vulnerabilities", "config_backups", "db_exports"]
+        .iter()
+        .any(|key| {
+            result[key]
+                .as_array()
+                .is_some_and(|items| !items.is_empty())
+        })
+}
+
 /// Summarize the JSON report of a finished scan.
-fn summarize_wpscan_report(scan_result: &Value, url: &str) -> Value {
-    let mut vulnerabilities = Vec::new();
+///
+/// Reads every part of the report that makes wpscan call a target vulnerable:
+/// core, plugins, themes, TimThumb files, config backups and database exports.
+fn summarize_wpscan_report(report: &Value, url: &str) -> Value {
+    let mut vulnerabilities = tagged_vulnerabilities(&report["version"], "WordPress core");
+
     let mut plugins = Vec::new();
+    for (slug, plugin) in entries(report, "plugins") {
+        vulnerabilities.extend(tagged_vulnerabilities(plugin, &format!("plugin {slug}")));
+        plugins.push(component_info(slug, plugin));
+    }
+
     let mut themes = Vec::new();
-    let mut users = Vec::new();
-
-    // Extract plugins with vulnerabilities
-    if let Some(plugins_obj) = scan_result.get("plugins").and_then(|v| v.as_object()) {
-        for (plugin_name, plugin_data) in plugins_obj {
-            let mut plugin_info = json!({
-                "name": plugin_name,
-                "version": plugin_data.get("version").and_then(|v| v.get("number")).and_then(|v| v.as_str()).unwrap_or("unknown"),
-            });
-
-            if let Some(vulns) = plugin_data
-                .get("vulnerabilities")
-                .and_then(|v| v.as_array())
-            {
-                plugin_info["vulnerabilities"] = json!(vulns);
-                if !vulns.is_empty() {
-                    vulnerabilities.extend_from_slice(vulns);
-                }
-            }
-
-            plugins.push(plugin_info);
-        }
+    for (slug, theme, active) in all_themes(report) {
+        vulnerabilities.extend(tagged_vulnerabilities(theme, &format!("theme {slug}")));
+        let mut info = component_info(slug, theme);
+        info["active"] = json!(active);
+        themes.push(info);
     }
 
-    // Extract themes with vulnerabilities
-    if let Some(themes_obj) = scan_result.get("themes").and_then(|v| v.as_object()) {
-        for (theme_name, theme_data) in themes_obj {
-            let mut theme_info = json!({
-                "name": theme_name,
-                "version": theme_data.get("version").and_then(|v| v.get("number")).and_then(|v| v.as_str()).unwrap_or("unknown"),
-            });
-
-            if let Some(vulns) = theme_data.get("vulnerabilities").and_then(|v| v.as_array()) {
-                theme_info["vulnerabilities"] = json!(vulns);
-                if !vulns.is_empty() {
-                    vulnerabilities.extend_from_slice(vulns);
-                }
-            }
-
-            themes.push(theme_info);
-        }
+    let mut timthumbs = Vec::new();
+    for (file, timthumb) in entries(report, "timthumbs") {
+        vulnerabilities.extend(tagged_vulnerabilities(
+            timthumb,
+            &format!("timthumb {file}"),
+        ));
+        timthumbs.push(component_info(file, timthumb));
     }
 
-    // Extract users
-    if let Some(users_obj) = scan_result.get("users").and_then(|v| v.as_object()) {
-        for (user_id, user_data) in users_obj {
-            users.push(json!({
-                "id": user_id,
-                "username": user_data.get("username").and_then(|v| v.as_str()).unwrap_or(""),
-                "found_by": user_data.get("found_by").and_then(|v| v.as_str()).unwrap_or(""),
-            }));
-        }
-    }
+    // wpscan keys `users` by username; the numeric ID is inside the entry.
+    let users: Vec<Value> = entries(report, "users")
+        .map(|(username, user)| {
+            json!({
+                "id": user["id"],
+                "username": username,
+                "found_by": user["found_by"].as_str().unwrap_or(""),
+            })
+        })
+        .collect();
 
-    let vuln_count = vulnerabilities.len();
-    let summary = format!(
+    // Both are keyed by the URL of the exposed file.
+    let config_backups: Vec<&String> = entries(report, "config_backups").map(|(u, _)| u).collect();
+    let db_exports: Vec<&String> = entries(report, "db_exports").map(|(u, _)| u).collect();
+
+    let mut summary = format!(
         "Found {} vulnerabilities, {} plugins, {} themes, {} users",
-        vuln_count,
+        vulnerabilities.len(),
         plugins.len(),
         themes.len(),
         users.len()
     );
+    for (count, what) in [
+        (config_backups.len(), "exposed config backups"),
+        (db_exports.len(), "exposed database exports"),
+        (timthumbs.len(), "TimThumb files"),
+    ] {
+        if count > 0 {
+            summary.push_str(&format!(", {count} {what}"));
+        }
+    }
+    let lookup_error = vulnerability_lookup_error(report);
+    if let Some(reason) = lookup_error {
+        summary = format!("Vulnerability lookup did not run ({reason}). {summary}");
+    }
 
     json!({
         "url": url,
@@ -281,9 +299,75 @@ fn summarize_wpscan_report(scan_result: &Value, url: &str) -> Value {
         "plugins": plugins,
         "themes": themes,
         "users": users,
-        "wordpress_version": scan_result.get("version").and_then(|v| v.get("number")).and_then(|v| v.as_str()).unwrap_or("unknown"),
+        "timthumbs": timthumbs,
+        "config_backups": config_backups,
+        "db_exports": db_exports,
+        "wordpress_version": version_number(report),
+        "vulnerability_lookup_error": lookup_error,
         "summary": summary,
     })
+}
+
+/// Why wpscan has no vulnerability data for core, plugins and themes, if so.
+///
+/// That data comes from the WPScan API. Without an API token the scan still
+/// finishes with exit 0 and lists no vulnerability, whatever the target runs.
+fn vulnerability_lookup_error(report: &Value) -> Option<&str> {
+    ["error", "http_error", "parse_error"]
+        .iter()
+        .find_map(|key| report["vuln_api"][key].as_str())
+        .map(|reason| reason.lines().next().unwrap_or("no reason given"))
+}
+
+/// The entries of an object in the report; none when the key is missing or null.
+fn entries<'a>(report: &'a Value, key: &str) -> impl Iterator<Item = (&'a String, &'a Value)> {
+    report[key].as_object().into_iter().flatten()
+}
+
+/// Every theme once, as `(slug, theme, is_active)`.
+///
+/// wpscan reports the active theme and its parents under `main_theme`, and
+/// `themes` can list the same theme again when theme enumeration finds it.
+fn all_themes(report: &Value) -> Vec<(&str, &Value, bool)> {
+    let main_theme = &report["main_theme"];
+    let parents = main_theme["parents"].as_array().into_iter().flatten();
+
+    let mut themes: Vec<(&str, &Value, bool)> = Vec::new();
+    let candidates = std::iter::once((main_theme, true))
+        .chain(parents.map(|parent| (parent, false)))
+        .filter_map(|(theme, active)| Some((theme["slug"].as_str()?, theme, active)))
+        .chain(entries(report, "themes").map(|(slug, theme)| (slug.as_str(), theme, false)));
+    for candidate in candidates {
+        if !themes.iter().any(|(slug, ..)| *slug == candidate.0) {
+            themes.push(candidate);
+        }
+    }
+    themes
+}
+
+/// Name, version and vulnerabilities of one plugin, theme or TimThumb file.
+fn component_info(name: &str, item: &Value) -> Value {
+    json!({
+        "name": name,
+        "version": version_number(item),
+        "vulnerabilities": item["vulnerabilities"].as_array().cloned().unwrap_or_default(),
+    })
+}
+
+fn version_number(item: &Value) -> &str {
+    item["version"]["number"].as_str().unwrap_or("unknown")
+}
+
+/// The vulnerabilities of one item, each marked with the component it is in.
+fn tagged_vulnerabilities(item: &Value, component: &str) -> Vec<Value> {
+    let mut vulnerabilities = item["vulnerabilities"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    for vulnerability in vulnerabilities.iter_mut().filter_map(Value::as_object_mut) {
+        vulnerability.insert("component".to_string(), json!(component));
+    }
+    vulnerabilities
 }
 
 #[cfg(test)]
@@ -362,5 +446,170 @@ mod tests {
             let msg = error_of(interpret_wpscan_result(&run, URL, 300));
             assert!(msg.contains("timed out after 300s"), "{msg}");
         }
+    }
+
+    fn vulnerable_run(report: Value) -> Value {
+        interpret_wpscan_run(5, &report.to_string(), "", URL).unwrap()
+    }
+
+    fn found(result: &Value) -> Vec<(&str, &str)> {
+        result["vulnerabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| {
+                (
+                    v["component"].as_str().unwrap(),
+                    v["title"].as_str().unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn core_vulnerability_is_reported() {
+        let result = vulnerable_run(json!({
+            "version": {"number": "5.0", "vulnerabilities": [{"title": "Core RCE"}]},
+            "main_theme": null,
+        }));
+        assert_eq!(found(&result), [("WordPress core", "Core RCE")]);
+        assert_eq!(result["wordpress_version"], "5.0");
+        assert_eq!(
+            result["summary"],
+            "Found 1 vulnerabilities, 0 plugins, 0 themes, 0 users"
+        );
+    }
+
+    #[test]
+    fn active_theme_and_its_parents_are_reported_once() {
+        let child = json!({
+            "slug": "child",
+            "version": {"number": "1.0"},
+            "vulnerabilities": [{"title": "Child XSS"}],
+            "parents": [{"slug": "parent", "version": null, "vulnerabilities": [{"title": "Parent LFI"}]}],
+        });
+        let other = json!({"slug": "other", "vulnerabilities": [{"title": "Other SQLi"}]});
+        let result = vulnerable_run(json!({
+            "version": null,
+            "main_theme": child.clone(),
+            "themes": {"child": child, "other": other},
+        }));
+        assert_eq!(
+            found(&result),
+            [
+                ("theme child", "Child XSS"),
+                ("theme parent", "Parent LFI"),
+                ("theme other", "Other SQLi"),
+            ]
+        );
+        let themes: Vec<_> = result["themes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| {
+                (
+                    t["name"].as_str().unwrap(),
+                    t["version"].as_str().unwrap(),
+                    t["active"].as_bool().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            themes,
+            [
+                ("child", "1.0", true),
+                ("parent", "unknown", false),
+                ("other", "unknown", false)
+            ]
+        );
+    }
+
+    #[test]
+    fn plugin_vulnerability_names_its_plugin() {
+        let result = interpret_wpscan_run(5, VULNERABLE, "", URL).unwrap();
+        assert_eq!(found(&result), [("plugin forms", "Forms < 1.3 - SQLi")]);
+    }
+
+    #[test]
+    fn exposed_files_are_reported() {
+        let result = vulnerable_run(json!({
+            "config_backups": {"http://10.0.0.5/wp-config.php~": {"found_by": "Direct Access"}},
+            "db_exports": {"http://10.0.0.5/db.sql": {"found_by": "Direct Access"}},
+        }));
+        assert_eq!(
+            result["config_backups"],
+            json!(["http://10.0.0.5/wp-config.php~"])
+        );
+        assert_eq!(result["db_exports"], json!(["http://10.0.0.5/db.sql"]));
+        assert_eq!(
+            result["summary"],
+            "Found 0 vulnerabilities, 0 plugins, 0 themes, 0 users, \
+             1 exposed config backups, 1 exposed database exports"
+        );
+    }
+
+    #[test]
+    fn timthumb_vulnerability_is_reported() {
+        let file = "http://10.0.0.5/timthumb.php";
+        let result = vulnerable_run(json!({
+            "timthumbs": {file: {"version": {"number": "1.3"}, "vulnerabilities": [{"title": "TimThumb RCE"}]}},
+        }));
+        assert_eq!(
+            found(&result),
+            [("timthumb http://10.0.0.5/timthumb.php", "TimThumb RCE")]
+        );
+        assert_eq!(result["timthumbs"][0]["version"], "1.3");
+        assert!(result["summary"]
+            .as_str()
+            .unwrap()
+            .ends_with("1 TimThumb files"));
+    }
+
+    #[test]
+    fn users_carry_username_and_numeric_id() {
+        let report = json!({"users": {"admin": {"id": 1, "found_by": "Author Posts"}}});
+        let result = interpret_wpscan_run(0, &report.to_string(), "", URL).unwrap();
+        assert_eq!(
+            result["users"],
+            json!([{"id": 1, "username": "admin", "found_by": "Author Posts"}])
+        );
+    }
+
+    #[test]
+    fn vulnerable_exit_never_says_nothing_was_found() {
+        let summary = vulnerable_run(json!({"a_new_section": {}}))["summary"].to_string();
+        assert!(summary.contains("as vulnerable"), "{summary}");
+        assert!(!summary.contains("Found 0"), "{summary}");
+
+        let clean = interpret_wpscan_run(0, CLEAN, "", URL).unwrap();
+        assert_eq!(
+            clean["summary"],
+            "Found 0 vulnerabilities, 0 plugins, 0 themes, 0 users"
+        );
+    }
+
+    #[test]
+    fn missing_vulnerability_lookup_is_not_a_clean_result() {
+        for key in ["error", "http_error", "parse_error"] {
+            let report = json!({"vuln_api": {key: "No API Token given\nsecond line"}});
+            let result = interpret_wpscan_run(0, &report.to_string(), "", URL).unwrap();
+            assert_eq!(result["vulnerability_lookup_error"], "No API Token given");
+            assert_eq!(
+                result["summary"],
+                "Vulnerability lookup did not run (No API Token given). \
+                 Found 0 vulnerabilities, 0 plugins, 0 themes, 0 users"
+            );
+        }
+
+        let report = json!({"vuln_api": {"http_error": ""}});
+        assert_eq!(vulnerability_lookup_error(&report), Some("no reason given"));
+
+        let report = json!({"vuln_api": {"plan": "free", "requests_remaining": 20}});
+        let result = interpret_wpscan_run(0, &report.to_string(), "", URL).unwrap();
+        assert_eq!(result["vulnerability_lookup_error"], Value::Null);
+        assert_eq!(
+            result["summary"],
+            "Found 0 vulnerabilities, 0 plugins, 0 themes, 0 users"
+        );
     }
 }
