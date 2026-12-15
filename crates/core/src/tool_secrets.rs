@@ -40,6 +40,7 @@ fn is_secret_param(key: &str) -> bool {
             | "hash"
             | "hashes"
             | "nthash"
+            | "nt_hash"
             | "ntlm_hash"
             | "cookie"
             | "cookies"
@@ -132,6 +133,11 @@ fn collect(value: &Value, under_secret_key: bool, out: &mut Vec<String>) {
 pub fn from_params(params: &Value) -> Vec<String> {
     let mut secrets = Vec::new();
     collect(params, false, &mut secrets);
+    // A pasted key often ends in a newline that a tool drops when it repeats
+    // the key, so match without the surrounding whitespace.
+    for secret in &mut secrets {
+        *secret = secret.trim().to_string();
+    }
     secrets.retain(|s| s.chars().count() >= MIN_TOOL_SECRET_LEN);
     secrets.sort();
     secrets.dedup();
@@ -258,6 +264,12 @@ mod tests {
     }
 
     #[test]
+    fn surrounding_whitespace_is_not_part_of_the_secret() {
+        let params = json!({"private_key": "KEYBODY\n", "password": " pw12 ", "token": " ab "});
+        assert_eq!(from_params(&params), ["KEYBODY", "pw12"]);
+    }
+
+    #[test]
     fn credential_keys_match_in_any_case_and_with_a_suffix() {
         for key in [
             "Password",
@@ -265,6 +277,7 @@ mod tests {
             "session_token",
             "client_secret",
             "NTHASH",
+            "nt_hash",
             "X-Auth-Token",
             "community",
             "passphrase",
