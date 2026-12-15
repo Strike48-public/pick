@@ -166,7 +166,7 @@ The classic technique categories. Order them by likelihood given the stack.
 - **SQL injection** (`sqlmap`, manual). Test every parameter that touches a
   database. Use error-based first (fast), then boolean-blind, then time-based
   on parameters that don't echo. NoSQL injection on document stores. See
-  OWASP WSTG 4.7.5 and OWASP Top 10 A03:2021.
+  OWASP WSTG 4.7.5 and OWASP Top 10 A05:2025.
 - **Cross-site scripting** (`dalfox`, `xsstrike`, manual). Reflected, stored,
   and DOM-based. Test in context: payload that escapes an attribute is
   different from payload that escapes a script block. Modern CSP changes the
@@ -179,7 +179,7 @@ The classic technique categories. Order them by likelihood given the stack.
 - **XXE** on XML endpoints — increasingly rare but devastating when present.
 - **SSRF** on any feature that fetches a URL on the server side: webhooks,
   PDF generators, image proxies, OAuth callback handlers. Probe internal
-  metadata endpoints (`169.254.169.254`) and loopback. See OWASP WSTG 4.9.
+  metadata endpoints (`169.254.169.254`) and loopback. See OWASP WSTG-INPV-19.
 - **Open redirect.** Often paired with phishing or OAuth state abuse.
 - **Insecure deserialization.** PHP, Java, .NET, Python pickle, Node.js
   serialized payloads. Test where you see base64 blobs in cookies or

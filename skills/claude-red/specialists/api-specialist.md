@@ -154,7 +154,7 @@ abstract "user A/B".
     works, does `DELETE /api/orders/123` quietly succeed?
   - Try the admin path with a non-privileged identity. Frameworks often gate by
     URL pattern; if the gate is misconfigured, you escalate.
-- **Mass assignment (API6:2023).** Send extra fields the documentation does
+- **Mass assignment (API3:2023).** Send extra fields the documentation does
   not list. Common bypasses: `role`, `is_admin`, `account_id`, `verified`,
   `email_verified`, `tier`, `discount_pct`. PATCH and PUT endpoints are
   worse than POST because they often accept partial updates that bypass
