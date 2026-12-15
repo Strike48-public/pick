@@ -354,7 +354,8 @@ fn is_secret_value_flag(arg: &str) -> bool {
 /// Each argument is passed through [`redact_arg`] individually so non-secret
 /// arguments stay fully visible as discrete list items instead of being
 /// dropped or blurred into one scrubbed blob (pick#335). The argument after a
-/// [`SECRET_VALUE_FLAGS`] flag is replaced whole, even when no caller marked it.
+/// secret flag (`--password`, `--cookie`, `-hashes`, ...) is replaced whole, and
+/// so is the value of `--cookie=<value>`, even when no caller marked it.
 #[must_use]
 pub fn redact_args(args: &[&str], known_secrets: &[&str]) -> Vec<String> {
     let mut previous: Option<&str> = None;
@@ -363,7 +364,12 @@ pub fn redact_args(args: &[&str], known_secrets: &[&str]) -> Vec<String> {
             let logged = if previous.is_some_and(is_secret_value_flag) {
                 REDACTION.to_string()
             } else {
-                redact_arg(arg, known_secrets)
+                match arg.split_once('=') {
+                    Some((flag, value)) if is_secret_value_flag(flag) && !value.is_empty() => {
+                        format!("{flag}={REDACTION}")
+                    }
+                    _ => redact_arg(arg, known_secrets),
+                }
             };
             previous = Some(arg);
             logged
@@ -1017,6 +1023,9 @@ mod tests {
         ] {
             let logged = redact_args(&[flag, "plainvalue", "target"], &[]);
             assert_eq!(logged, [flag, REDACTION, "target"], "after {flag}");
+            let joined = format!("{flag}=plainvalue");
+            let logged = redact_args(&[joined.as_str(), "target"], &[]);
+            assert_eq!(logged, [format!("{flag}={REDACTION}").as_str(), "target"]);
         }
     }
 

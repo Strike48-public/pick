@@ -4,7 +4,9 @@
 //! runs, as hydra does with `-p`. Pattern redaction cannot tell a bare password
 //! argument from any other word, so only the registry's by-value scrub keeps
 //! it out of the log. This file is its own test binary because it turns the
-//! sandbox off for the whole process.
+//! sandbox off for the whole process. Unix only: the test tool runs `echo`.
+
+#![cfg(all(feature = "desktop", unix))]
 
 use std::io::Write;
 use std::sync::{Arc, Mutex};

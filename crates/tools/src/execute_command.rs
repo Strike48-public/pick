@@ -426,7 +426,7 @@ fn binary_basename(command: &str) -> &str {
 /// workspace-hosted file would be readable by the agent itself, defeating
 /// pick#162's "the LLM never sees the credential" invariant. That design (a
 /// sandbox-private path plus guaranteed cleanup) is deferred; the log-side
-/// half of #335 is closed by value via `execute_command_with_secret`.
+/// half of #335 is closed by value via `execute_command_with_secrets`.
 fn header_flags_for(binary: &str, header: &str) -> Option<Vec<String>> {
     match binary {
         "curl" | "ffuf" => Some(vec!["-H".to_string(), header.to_string()]),

@@ -4,7 +4,7 @@
 //! Tools put passwords, hashes, cookies and tokens on the command line of the
 //! binary they run (`hydra -p <password>`, `sqlmap --cookie <value>`). The
 //! command layer logs each argument after pattern redaction, and a bare value
-//! matches no pattern, so it reached the log in clear text (pick#335).
+//! matches no pattern, so it reached the log in clear text (pick#685).
 //! [`crate::tools::ToolRegistry::execute`] collects the sensitive parameter
 //! values with [`from_params`] and runs the tool inside [`scope`]; the command
 //! layer reads them back with [`current`]. No tool has to mark its own
@@ -27,8 +27,10 @@ tokio::task_local! {
 }
 
 /// Whether a tool parameter name holds a credential.
+/// Hyphens count as underscores, so a header name such as `X-Auth-Token`
+/// matches like `x_auth_token`.
 fn is_secret_param(key: &str) -> bool {
-    let key = key.to_ascii_lowercase();
+    let key = key.to_ascii_lowercase().replace('-', "_");
     matches!(
         key.as_str(),
         "password"
@@ -48,8 +50,17 @@ fn is_secret_param(key: &str) -> bool {
             | "apikey"
             | "auth_token"
             | "auth_cred"
+            | "authorization"
             | "bearer"
-    ) || ["_password", "_passwd", "_token", "_secret"]
+            | "credential"
+            | "credentials"
+            | "passphrase"
+            | "private_key"
+            | "secret_key"
+            | "access_key"
+            | "session_id"
+            | "community"
+    ) || ["_password", "_passwd", "_token", "_secret", "_passphrase"]
         .iter()
         .any(|suffix| key.ends_with(suffix))
 }
@@ -72,12 +83,15 @@ fn collect(value: &Value, under_secret_key: bool, out: &mut Vec<String>) {
     match value {
         Value::String(s) if under_secret_key => out.push(s.clone()),
         Value::String(s) => out.extend(userinfo_password(s).map(str::to_string)),
+        Value::Number(n) if under_secret_key => out.push(n.to_string()),
         Value::Array(items) => items
             .iter()
             .for_each(|item| collect(item, under_secret_key, out)),
+        // Everything under a credential key is a credential, at any depth
+        // (`"cookies": {"session": "..."}`).
         Value::Object(map) => map
             .iter()
-            .for_each(|(key, item)| collect(item, is_secret_param(key), out)),
+            .for_each(|(key, item)| collect(item, under_secret_key || is_secret_param(key), out)),
         _ => {}
     }
 }
@@ -89,7 +103,7 @@ fn collect(value: &Value, under_secret_key: bool, out: &mut Vec<String>) {
 pub fn from_params(params: &Value) -> Vec<String> {
     let mut secrets = Vec::new();
     collect(params, false, &mut secrets);
-    secrets.retain(|s| s.len() >= MIN_TOOL_SECRET_LEN);
+    secrets.retain(|s| s.chars().count() >= MIN_TOOL_SECRET_LEN);
     secrets.sort();
     secrets.dedup();
     secrets
@@ -161,8 +175,22 @@ mod tests {
     }
 
     #[test]
+    fn everything_under_a_credential_key_counts_at_any_depth() {
+        let params = json!({
+            "cookies": {"session": "f4k3s3ss10n", "prefs": {"theme": "darkmode"}},
+            "headers": {"Authorization": "Bearer abc123", "Accept": "text/html"},
+            "pin": 1234,
+            "password": 98765432,
+        });
+        assert_eq!(
+            from_params(&params),
+            ["98765432", "Bearer abc123", "darkmode", "f4k3s3ss10n"]
+        );
+    }
+
+    #[test]
     fn skips_values_too_short_to_scrub_safely() {
-        let params = json!({"password": "abc", "token": "toor"});
+        let params = json!({"password": "abc", "token": "toor", "secret": "ééé"});
         assert_eq!(from_params(&params), ["toor"]);
     }
 
@@ -174,6 +202,9 @@ mod tests {
             "session_token",
             "client_secret",
             "NTHASH",
+            "X-Auth-Token",
+            "community",
+            "passphrase",
         ] {
             assert_eq!(
                 from_params(&json!({key: "value1234"})),

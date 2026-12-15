@@ -219,7 +219,7 @@ impl BaseConnector for PentestConnector {
         let budget = self.budget.clone();
 
         Box::pin(async move {
-            tracing::debug!("Raw execute request: {}", request);
+            tracing::debug!("Execute request: {}", describe_request(&request));
 
             // Route by request shape: app requests have "path" but no "tool"
             if request.get("path").is_some() && request.get("tool").is_none() {
@@ -396,5 +396,51 @@ impl BaseConnector for PentestConnector {
 
     fn timeout_ms(&self) -> u64 {
         300_000 // 5 minutes
+    }
+}
+
+/// What an execute request asks for, without its values: the tool, or the app
+/// path, and the names of the parameter and metadata keys. The request carries
+/// tool credentials (`password`, `hashes`, `cookie`) and the session token, so
+/// it is never logged whole (pick#685).
+fn describe_request(request: &Value) -> String {
+    let keys = |field: &str| -> Vec<String> {
+        request
+            .get(field)
+            .and_then(Value::as_object)
+            .map(|map| map.keys().cloned().collect())
+            .unwrap_or_default()
+    };
+    let target = match (request.get("tool"), request.get("path")) {
+        (Some(tool), _) => format!("tool={}", tool.as_str().unwrap_or("?")),
+        (None, Some(path)) => format!("path={}", path.as_str().unwrap_or("?")),
+        (None, None) => "tool=?".to_string(),
+    };
+    format!(
+        "{target} parameter_keys={:?} metadata_keys={:?}",
+        keys("parameters"),
+        keys("metadata")
+    )
+}
+
+#[cfg(test)]
+mod describe_request_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn names_the_tool_and_keys_but_no_values() {
+        let request = json!({
+            "tool": "hydra",
+            "parameters": {"target": "10.0.0.5", "password": "Summer2024x"},
+            "metadata": {"session_token": "fake-session-token-123"},
+        });
+        let described = describe_request(&request);
+        assert!(described.contains("tool=hydra"), "{described}");
+        assert!(described.contains("\"password\""), "{described}");
+        assert!(described.contains("\"session_token\""), "{described}");
+        for value in ["Summer2024x", "fake-session-token-123", "10.0.0.5"] {
+            assert!(!described.contains(value), "{value} logged: {described}");
+        }
     }
 }
