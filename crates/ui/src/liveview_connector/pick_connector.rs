@@ -829,6 +829,7 @@ impl BaseConnector for PickConnector {
                         ctx = ctx.with_matrix_client(matrix_client);
                     }
 
+                    let secrets = pentest_core::tool_secrets::from_params(&params);
                     let tools = self.tools.read().await;
                     let result = match tools.execute(&tool_name, params, &ctx).await {
                         Ok(result) => {
@@ -856,6 +857,7 @@ impl BaseConnector for PickConnector {
                         &tool_name,
                         start.elapsed().as_millis() as u64,
                         &result,
+                        &secrets,
                     );
 
                     // Budget bookkeeping (agent hardening C3): `/begin_scan` starts
@@ -1760,6 +1762,21 @@ mod tests {
             );
         }
         assert!(!output.contains("secret-token-value"), "{output}");
+
+        // The failure line is written after the tool's credential scope ends,
+        // so this hop has to hand the credentials to it (pick#335).
+        failing_connector()
+            .execute_with_context(
+                json!({"tool": "failing_tool", "parameters": {"password": "Summer2024x"}}),
+                None,
+                &ctx,
+            )
+            .await
+            .expect("hop returns Ok(ToolResult) even when the tool fails");
+        let output = String::from_utf8(buffer.0.lock().expect("buffer poisoned").clone())
+            .expect("utf8 log output");
+        assert!(output.contains("login failed: admin"), "no failure line");
+        assert!(!output.contains("Summer2024x"), "password in the log");
     }
 
     /// Counts its starts and parks until released, so a test can hold a slot.
@@ -2387,6 +2404,7 @@ mod tests {
 
     /// Fails the way a real tool does when its binary is missing: a classified
     /// error with the io cause attached (mirrors tool_connector's FailingTool).
+    /// Called with a password, it repeats it in its error, as some login tools do.
     struct FailingTool;
 
     #[async_trait::async_trait]
@@ -2402,9 +2420,13 @@ mod tests {
         }
         async fn execute(
             &self,
-            _params: Value,
+            params: Value,
             _ctx: &pentest_core::tools::ToolContext,
         ) -> pentest_core::error::Result<pentest_core::tools::ToolResult> {
+            if let Some(password) = params["password"].as_str() {
+                let message = format!("login failed: admin {password}");
+                return Err(pentest_core::error::Error::ToolExecution(message));
+            }
             Err(
                 pentest_core::error::Error::ToolExecution("nmap failed".into()).with_source(
                     std::io::Error::new(std::io::ErrorKind::NotFound, "nmap: command not found"),
