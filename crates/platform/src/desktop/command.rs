@@ -108,15 +108,16 @@ pub async fn execute_command_in_dir(
     timeout_duration: Duration,
     working_dir: Option<&Path>,
 ) -> Result<CommandResult> {
-    execute_command_in_dir_redacted(cmd, args, timeout_duration, working_dir, None).await
+    execute_command_in_dir_redacted(cmd, args, timeout_duration, working_dir, &[]).await
 }
 
-/// Execute a command, scrubbing `known_secret` from every log line.
+/// Execute a command, scrubbing `known_secrets` from every log line.
 ///
-/// On a differential-authz identity run the caller splices an injected
-/// credential into `args`; it passes the exact value here so the log sites
-/// below redact it BY VALUE (immune to exotic header shapes the pattern
-/// redactor misses, pick#335) while non-secret arguments stay visible.
+/// A caller that puts a credential into `args` (an injected differential-authz
+/// identity, or a password, hash, cookie or token a tool passes to its binary)
+/// passes the exact values here so the log sites below redact them BY VALUE
+/// (immune to shapes the pattern redactor misses, such as a bare `-p`
+/// password, pick#335) while non-secret arguments stay visible.
 ///
 /// Execution itself is identical to [`execute_command_in_dir`] — the secret
 /// still reaches the subprocess via argv (see the process-table note at the
@@ -126,8 +127,23 @@ pub async fn execute_command_in_dir_redacted(
     args: &[&str],
     timeout_duration: Duration,
     working_dir: Option<&Path>,
-    known_secret: Option<&str>,
+    known_secrets: &[&str],
 ) -> Result<CommandResult> {
+    // The credentials of the tool run this call belongs to (its `password`,
+    // `hashes`, `cookie`, `api_token` parameters), scoped by the tool registry,
+    // join the ones the caller passed. A tool that puts `-p <password>` on the
+    // command line needs no marking of its own (pick#335).
+    let tool_secrets = pentest_core::tool_secrets::current();
+    let known_secrets: Vec<&str> = known_secrets
+        .iter()
+        .copied()
+        .chain(tool_secrets.iter().map(String::as_str))
+        .collect();
+    let known_secrets = known_secrets.as_slice();
+    // `cmd` can be a whole shell line (the execute_command tool), so it is
+    // redacted like an argument before any log line shows it.
+    let loggable_cmd = pentest_core::provenance::redact_arg(cmd, known_secrets);
+
     // If sandbox is disabled, execute on the host.
     if !is_sandbox_enabled() {
         // Structured per-argument redaction: a differential-authz identity run
@@ -136,10 +152,10 @@ pub async fn execute_command_in_dir_redacted(
         // argument is redacted individually (known secret by value, then the
         // pattern redactor as defense in depth) so non-secret args stay fully
         // visible — not blanket arg-dropping (#317 review HIGH, pick#335).
-        let redacted_args = pentest_core::provenance::redact_args(args, known_secret);
+        let redacted_args = pentest_core::provenance::redact_args(args, known_secrets);
         tracing::debug!(
             "Sandbox disabled, executing directly: {} {:?}",
-            cmd,
+            loggable_cmd,
             redacted_args
         );
 
@@ -201,20 +217,21 @@ pub async fn execute_command_in_dir_redacted(
     // actually runs while guaranteeing the secret never survives. `full_cmd`
     // itself (with the secret) is still what reaches the subprocess — see the
     // process-table residual note below.
-    let redacted_args = pentest_core::provenance::redact_args(args, known_secret);
+    let redacted_args = pentest_core::provenance::redact_args(args, known_secrets);
     let loggable_full_cmd = if args.is_empty() {
-        cmd.to_string()
+        loggable_cmd.clone()
     } else {
         let escaped_redacted: Vec<String> = redacted_args.iter().map(|a| shell_escape(a)).collect();
-        format!("{} {}", cmd, escaped_redacted.join(" "))
+        format!("{} {}", loggable_cmd, escaped_redacted.join(" "))
     };
 
     // Redact args/full_cmd before logging: on a differential-authz identity run
     // these carry the injected credential, and any log sink (journald/Quickwit)
     // would otherwise capture it in plaintext (#317 review HIGH, pick#335).
-    // Structured redaction (`redact_args`): the KNOWN injected secret is scrubbed
-    // by value first (immune to exotic shapes like `X-Api-Id: ab12cd` that no
-    // regex catches), then the pattern redactor runs as defense in depth.
+    // Structured redaction (`redact_args`): each KNOWN secret is scrubbed by
+    // value first (immune to shapes like `X-Api-Id: ab12cd` or a bare `-p`
+    // password that no regex catches), then the pattern redactor runs as
+    // defense in depth.
     // Non-secret arguments stay fully visible for debuggability.
     //
     // PROCESS-TABLE RESIDUAL (pick#335, documented honestly): the secret still
@@ -229,7 +246,7 @@ pub async fn execute_command_in_dir_redacted(
     // (gated on matrix#3354).
     tracing::info!(
         "[execute_command] cmd={:?} args={:?} full_cmd={}",
-        cmd,
+        loggable_cmd,
         redacted_args,
         loggable_full_cmd
     );
@@ -249,14 +266,21 @@ pub async fn execute_command_in_dir_redacted(
     // legitimate tool run that exited nonzero.
     tracing::info!(
         "[execute_command] Sandbox enabled, attempting to get sandbox manager for: {}",
-        cmd
+        loggable_cmd
     );
+    let sandbox_secrets = sandbox_log_secrets(known_secrets);
+    let sandbox_secret_refs: Vec<&str> = sandbox_secrets.iter().map(String::as_str).collect();
     let attempt = match sandbox::get_sandbox_manager().await {
         Ok(manager) => {
             tracing::info!("[execute_command] Sandbox manager obtained, backend={}, is_ready={}, executing: {}",
-                manager.backend(), manager.is_ready(), cmd);
+                manager.backend(), manager.is_ready(), loggable_cmd);
             match manager
-                .execute(&full_cmd, timeout_duration, working_dir, known_secret)
+                .execute(
+                    &full_cmd,
+                    timeout_duration,
+                    working_dir,
+                    &sandbox_secret_refs,
+                )
                 .await
             {
                 Ok(result) => SandboxAttempt::Executed(result),
@@ -266,7 +290,24 @@ pub async fn execute_command_in_dir_redacted(
         Err(e) => SandboxAttempt::InitFailed(e.to_string()),
     };
 
-    resolve_enabled_attempt(cmd, attempt)
+    resolve_enabled_attempt(&loggable_cmd, attempt)
+}
+
+/// The secrets the sandbox layer scrubs from the shell-escaped `full_cmd` it
+/// logs: each value as given and as it reads inside quotes. `shell_escape`
+/// wraps an argument in quotes and rewrites each `'` in it as `'\''`, so a
+/// secret that contains `'` (`pa'ss`, alone or inside a larger argument such as
+/// `CORP/admin:pa'ss@dc01`) is no longer a substring of the logged command; the
+/// rewritten form is.
+fn sandbox_log_secrets(known_secrets: &[&str]) -> Vec<String> {
+    let mut secrets = Vec::new();
+    for secret in known_secrets.iter().filter(|secret| !secret.is_empty()) {
+        secrets.push(secret.to_string());
+        if secret.contains('\'') {
+            secrets.push(secret.replace('\'', "'\\''"));
+        }
+    }
+    secrets
 }
 
 /// Outcome of a sandboxed execution attempt when the sandbox is enabled.
@@ -653,7 +694,7 @@ mod tests {
         ];
 
         // The per-arg form the log line now builds.
-        let logged_args = pentest_core::provenance::redact_args(&args, Some(secret));
+        let logged_args = pentest_core::provenance::redact_args(&args, &[secret]);
         let joined = logged_args.join(" ");
         assert!(
             !joined.contains(secret),
@@ -667,7 +708,7 @@ mod tests {
         // The `full_cmd` form (shell-escaped join, as built above).
         let escaped: Vec<String> = args.iter().map(|a| shell_escape(a)).collect();
         let full_cmd = format!("curl {}", escaped.join(" "));
-        let logged_full = pentest_core::provenance::redact_arg(&full_cmd, Some(secret));
+        let logged_full = pentest_core::provenance::redact_arg(&full_cmd, &[secret]);
         assert!(
             !logged_full.contains(secret),
             "credential must be redacted from logged full_cmd: {logged_full}"
@@ -688,7 +729,7 @@ mod tests {
             "precondition: shape is not caught by pattern redaction"
         );
 
-        let logged = pentest_core::provenance::redact_args(&args, Some(secret)).join(" ");
+        let logged = pentest_core::provenance::redact_args(&args, &[secret]).join(" ");
         assert!(
             !logged.contains("ab12cd"),
             "exotic-shape credential leaked into logged args: {logged}"
@@ -696,11 +737,36 @@ mod tests {
 
         let escaped: Vec<String> = args.iter().map(|a| shell_escape(a)).collect();
         let full_cmd = format!("curl {}", escaped.join(" "));
-        let logged_full = pentest_core::provenance::redact_arg(&full_cmd, Some(secret));
+        let logged_full = pentest_core::provenance::redact_arg(&full_cmd, &[secret]);
         assert!(
             !logged_full.contains("ab12cd"),
             "exotic-shape credential leaked into logged full_cmd: {logged_full}"
         );
+    }
+
+    #[test]
+    fn sandbox_log_secrets_cover_a_quote_inside_the_escaped_command() {
+        // The sandbox logs the shell-escaped command, where `pa'ss` reads
+        // `pa'\''ss`; scrubbing only the raw value would miss it there, alone
+        // or inside a larger argument such as an impacket target (#685).
+        let secret = "pa'ss";
+        let args = ["-p", secret, "CORP/admin:pa'ss@dc01"];
+        let escaped: Vec<String> = args.iter().map(|a| shell_escape(a)).collect();
+        let full_cmd = format!("tool {}", escaped.join(" "));
+        assert!(
+            !full_cmd.contains(secret),
+            "precondition: raw value is escaped away"
+        );
+
+        let secrets = sandbox_log_secrets(&[secret, ""]);
+        let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+        let logged = pentest_core::provenance::redact_arg(&full_cmd, &refs);
+        assert!(!logged.contains("pa"), "secret survived: {logged}");
+        assert!(
+            logged.contains("CORP/admin:"),
+            "rest of the argument kept: {logged}"
+        );
+        assert!(logged.contains("@dc01"), "host kept: {logged}");
     }
 
     /// True while a live (non-zombie) `sleep <secs>` process exists.

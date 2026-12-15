@@ -163,33 +163,23 @@ impl PentestTool for ExecuteCommandTool {
             // Thread the injected secret down to the platform command layer so
             // its tracing lines redact it BY VALUE (exotic header shapes defeat
             // the regex-only redactor; pick#335). Anonymous identities inject an
-            // empty secret — pass None so nothing value-scrubs.
-            let injected_secret = applied_identity
+            // empty secret — pass none so nothing value-scrubs.
+            let injected_secrets: Vec<&str> = applied_identity
                 .as_ref()
                 .map(|a| a.secret.as_str())
-                .filter(|s| !s.is_empty());
+                .filter(|s| !s.is_empty())
+                .into_iter()
+                .collect();
 
-            let result = if let Some(ref workspace) = workspace_path {
-                platform
-                    .execute_command_with_secret(
-                        command,
-                        &args_refs,
-                        timeout,
-                        Some(workspace.as_path()),
-                        injected_secret,
-                    )
-                    .await?
-            } else {
-                platform
-                    .execute_command_with_secret(
-                        command,
-                        &args_refs,
-                        timeout,
-                        None,
-                        injected_secret,
-                    )
-                    .await?
-            };
+            let result = platform
+                .execute_command_with_secrets(
+                    command,
+                    &args_refs,
+                    timeout,
+                    workspace_path.as_deref(),
+                    &injected_secrets,
+                )
+                .await?;
 
             let full_command = format_full_command(command, &args);
             let (data, provenance) = build_run_output(full_command, result, &applied_identity);

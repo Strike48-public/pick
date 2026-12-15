@@ -1061,7 +1061,10 @@ impl ToolRegistry {
                         .get(crate::telemetry::BAGGAGE_HEADER)
                         .map(String::as_str),
                 );
-                let result = tool.execute(params, ctx).await;
+                // The command layer scrubs the credentials this tool was
+                // called with from its log lines by value (pick#335).
+                let secrets = crate::tool_secrets::from_params(&params);
+                let result = crate::tool_secrets::scope(secrets, tool.execute(params, ctx)).await;
                 let outcome = if result.is_ok() { "ok" } else { "error" };
                 span.finish(&[("outcome", outcome)]);
                 // Network-discovery tools also fire the network.check activity so

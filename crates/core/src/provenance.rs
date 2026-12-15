@@ -303,33 +303,71 @@ pub fn redact_known_secret(text: &str, secret: &str) -> String {
 /// Redact a single argv element for logging.
 ///
 /// This is the structured (per-argument) counterpart to formatting the whole
-/// argv into one string and pattern-scrubbing it: when the injected secret of a
-/// differential-authz identity run is *known* (pick#314/#317), it is scrubbed
-/// from this argument by exact substring FIRST, so an odd-shaped header value
-/// no regex catches (`X-Api-Id: ab12cd`) is still removed. The pattern-based
+/// argv into one string and pattern-scrubbing it: each *known* secret (the
+/// injected credential of a differential-authz identity run, pick#314/#317, or
+/// a password, cookie or token a tool put on its command line) is scrubbed
+/// from this argument by exact substring FIRST, so a value no regex catches
+/// (`X-Api-Id: ab12cd`, a bare `-p` password) is still removed. The pattern-based
 /// [`redact`] then runs as defense in depth (user-supplied creds in the same
 /// argument, or a secret the caller did not know about). Arguments that carry
-/// neither the known secret nor a secret-shaped pattern are returned
+/// neither a known secret nor a secret-shaped pattern are returned
 /// semantically unchanged, keeping them fully visible for debuggability —
 /// structured redaction, not blanket argument dropping (pick#335).
+///
+/// `known_secrets` are scrubbed longest first, so a secret that contains a
+/// shorter one is removed whole instead of leaving its tail behind.
 #[must_use]
-pub fn redact_arg(arg: &str, known_secret: Option<&str>) -> String {
-    let value_scrubbed = match known_secret {
-        Some(secret) => redact_known_secret(arg, secret),
-        None => arg.to_string(),
-    };
+pub fn redact_arg(arg: &str, known_secrets: &[&str]) -> String {
+    let mut secrets = known_secrets.to_vec();
+    secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    let value_scrubbed = secrets.iter().fold(arg.to_string(), |acc, secret| {
+        redact_known_secret(&acc, secret)
+    });
     redact(&value_scrubbed)
+}
+
+/// Long flags whose next argument is a credential for every tool that takes
+/// them. Tools pass the flag and its value as two arguments, so the
+/// flag-and-value patterns in [`redact`] never see them together. Short flags
+/// stay with the tool, which marks its own secrets: `-p` is a password for
+/// hydra but a port list for nmap.
+const SECRET_VALUE_FLAGS: &[&str] = &[
+    "--password",
+    "--passwd",
+    "--cookie",
+    "--token",
+    "--api-token",
+    "--api-key",
+    "--apikey",
+    "--auth-cred",
+    "-hashes",
+];
+
+fn is_secret_value_flag(arg: &str) -> bool {
+    SECRET_VALUE_FLAGS
+        .iter()
+        .any(|flag| arg.eq_ignore_ascii_case(flag))
 }
 
 /// Redact an argument vector for logging, one element at a time.
 ///
 /// Each argument is passed through [`redact_arg`] individually so non-secret
 /// arguments stay fully visible as discrete list items instead of being
-/// dropped or blurred into one scrubbed blob (pick#335).
+/// dropped or blurred into one scrubbed blob (pick#335). The argument after a
+/// [`SECRET_VALUE_FLAGS`] flag is replaced whole, even when no caller marked it.
 #[must_use]
-pub fn redact_args(args: &[&str], known_secret: Option<&str>) -> Vec<String> {
+pub fn redact_args(args: &[&str], known_secrets: &[&str]) -> Vec<String> {
+    let mut previous: Option<&str> = None;
     args.iter()
-        .map(|arg| redact_arg(arg, known_secret))
+        .map(|arg| {
+            let logged = if previous.is_some_and(is_secret_value_flag) {
+                REDACTION.to_string()
+            } else {
+                redact_arg(arg, known_secrets)
+            };
+            previous = Some(arg);
+            logged
+        })
         .collect()
 }
 
@@ -879,7 +917,7 @@ mod tests {
             redact(arg).contains("ab12cd"),
             "precondition: shape is not caught by pattern redaction"
         );
-        let logged = redact_arg(arg, Some(secret));
+        let logged = redact_arg(arg, &[secret]);
         assert!(!logged.contains("ab12cd"), "known secret leaked: {logged}");
         assert!(logged.contains(REDACTION));
     }
@@ -892,7 +930,7 @@ mod tests {
         let args = ["-sS", "-p-", "10.0.0.1"];
         for arg in args {
             assert_eq!(
-                redact_arg(arg, Some(secret)),
+                redact_arg(arg, &[secret]),
                 arg,
                 "non-secret arg must survive verbatim"
             );
@@ -903,7 +941,7 @@ mod tests {
     fn redact_args_redacts_only_the_credential_bearing_element() {
         let secret = "Cookie: sid=ab12cd";
         let args = ["-H", secret, "https://target.example", "-k"];
-        let logged = redact_args(&args, Some(secret));
+        let logged = redact_args(&args, &[secret]);
         assert_eq!(
             logged.len(),
             args.len(),
@@ -927,7 +965,7 @@ mod tests {
         // same string — exactly why by-value scrubbing matters for identity
         // runs), so use a long-hex token shape the pattern redactor does catch.
         let token = "a".repeat(40);
-        let logged = redact_args(&["--token", &token], None);
+        let logged = redact_args(&["--token", &token], &[]);
         assert!(!logged[1].contains(&token), "pattern miss: {}", logged[1]);
         assert!(logged[1].contains(REDACTION));
     }
@@ -937,8 +975,57 @@ mod tests {
         // None (no identity) and an anonymous identity (empty secret) must not
         // corrupt the argument — both fall back to pattern-only redaction.
         let arg = "just an ordinary argument";
-        assert_eq!(redact_arg(arg, None), arg);
-        assert_eq!(redact_arg(arg, Some("")), arg);
+        assert_eq!(redact_arg(arg, &[]), arg);
+        assert_eq!(redact_arg(arg, &[""]), arg);
+    }
+
+    #[test]
+    fn redact_args_scrubs_every_known_secret() {
+        // A tool can put several credentials on one command line (a password
+        // and a hash, a cookie and a token). Each is scrubbed by value, and a
+        // secret that contains a shorter one goes whole, leaving no tail.
+        let args = [
+            "-p",
+            "Summer2024x",
+            "-H",
+            "lm:nt",
+            "CORP/admin:Summer2024x!@dc01",
+        ];
+        let logged = redact_args(&args, &["Summer2024x", "Summer2024x!", "lm:nt"]).join(" ");
+        for secret in ["Summer2024x", "lm:nt", "!@dc01"] {
+            assert!(!logged.contains(secret), "{secret} survived: {logged}");
+        }
+        assert!(
+            logged.contains("CORP/admin:"),
+            "non-secret part kept: {logged}"
+        );
+        assert!(logged.contains("@dc01"), "host kept: {logged}");
+    }
+
+    #[test]
+    fn redact_args_redacts_the_value_after_a_secret_flag() {
+        // Tools pass a flag and its value as two arguments, so no
+        // flag-and-value pattern sees them together; the value goes on the
+        // flag alone, in any letter case.
+        for flag in [
+            "--password",
+            "--COOKIE",
+            "--api-token",
+            "--token",
+            "-hashes",
+            "--auth-cred",
+        ] {
+            let logged = redact_args(&[flag, "plainvalue", "target"], &[]);
+            assert_eq!(logged, [flag, REDACTION, "target"], "after {flag}");
+        }
+    }
+
+    #[test]
+    fn redact_args_keeps_ambiguous_short_flag_values() {
+        // `-p` is a port list for nmap, so it is never redacted on the flag
+        // alone; a tool that passes a password with `-p` marks it instead.
+        let logged = redact_args(&["-sS", "-p", "22,80", "10.0.0.1"], &[]);
+        assert_eq!(logged, ["-sS", "-p", "22,80", "10.0.0.1"]);
     }
 
     #[test]

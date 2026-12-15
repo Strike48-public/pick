@@ -454,7 +454,7 @@ impl SandboxManager {
     /// does not run it again. Returns the verified backend, or why it is not.
     pub async fn verify(&self) -> SandboxResult<SandboxBackend> {
         self.verify_with(|backend| async move {
-            self.run_on(backend, VERIFY_COMMAND, VERIFY_TIMEOUT, None, None)
+            self.run_on(backend, VERIFY_COMMAND, VERIFY_TIMEOUT, None, &[])
                 .await
         })
         .await
@@ -613,7 +613,7 @@ impl SandboxManager {
 
     /// Execute a command in the sandbox
     ///
-    /// `known_secret` (a credential injected into `cmd` by a differential-authz
+    /// `known_secrets` (a credential injected into `cmd` by a differential-authz
     /// identity run, pick#314) is threaded through so executors that log the
     /// inner command can redact it BY VALUE from their tracing output (pick#335).
     /// It does not affect execution.
@@ -622,15 +622,15 @@ impl SandboxManager {
         cmd: &str,
         timeout: Duration,
         working_dir: Option<&Path>,
-        known_secret: Option<&str>,
+        known_secrets: &[&str],
     ) -> SandboxResult<CommandResult> {
         tracing::debug!(
             "[SandboxManager::execute] Ensuring rootfs is ready for command: {}",
-            pentest_core::provenance::redact_arg(cmd, known_secret)
+            pentest_core::provenance::redact_arg(cmd, known_secrets)
         );
         self.execute_with(
             || self.verify(),
-            |backend| self.run_on(backend, cmd, timeout, working_dir, known_secret),
+            |backend| self.run_on(backend, cmd, timeout, working_dir, known_secrets),
         )
         .await
     }
@@ -704,32 +704,32 @@ impl SandboxManager {
         cmd: &str,
         timeout: Duration,
         working_dir: Option<&Path>,
-        known_secret: Option<&str>,
+        known_secrets: &[&str],
     ) -> SandboxResult<CommandResult> {
         match backend {
             SandboxBackend::Bwrap => {
                 let executor = bwrap::BwrapExecutor::new(self.config.clone());
                 executor
-                    .execute(cmd, timeout, working_dir, known_secret)
+                    .execute(cmd, timeout, working_dir, known_secrets)
                     .await
             }
             SandboxBackend::Proot => {
                 let proot_path = proot::ProotExecutor::get_proot_path(&self.config).await?;
                 let executor = proot::ProotExecutor::new(self.config.clone(), proot_path);
                 executor
-                    .execute(cmd, timeout, working_dir, known_secret)
+                    .execute(cmd, timeout, working_dir, known_secrets)
                     .await
             }
             SandboxBackend::Wsl => {
                 let executor = wsl::WslExecutor::new(self.config.clone());
                 executor
-                    .execute(cmd, timeout, working_dir, known_secret)
+                    .execute(cmd, timeout, working_dir, known_secrets)
                     .await
             }
             SandboxBackend::Docker => {
                 let executor = docker::DockerExecutor::new(self.config.clone());
                 executor
-                    .execute(cmd, timeout, working_dir, known_secret)
+                    .execute(cmd, timeout, working_dir, known_secrets)
                     .await
             }
         }
