@@ -998,8 +998,8 @@ mod tests {
             "CORP/admin:Summer2024x!@dc01",
         ];
         let logged = redact_args(&args, &["Summer2024x", "Summer2024x!", "lm:nt"]).join(" ");
-        for secret in ["Summer2024x", "lm:nt", "!@dc01"] {
-            assert!(!logged.contains(secret), "{secret} survived: {logged}");
+        for (i, secret) in ["Summer2024x", "lm:nt", "!@dc01"].iter().enumerate() {
+            assert!(!logged.contains(secret), "secret {i} survived");
         }
         assert!(
             logged.contains("CORP/admin:"),

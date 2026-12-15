@@ -167,11 +167,7 @@ mod tests {
             "ssh": "root@10.0.0.5:22",
             "note": "see admin:secret@host for details",
         });
-        assert!(
-            from_params(&params).is_empty(),
-            "{:?}",
-            from_params(&params)
-        );
+        assert_eq!(from_params(&params).len(), 0);
     }
 
     #[test]

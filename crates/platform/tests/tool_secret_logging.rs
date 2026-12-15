@@ -127,8 +127,9 @@ async fn tool_credentials_are_scrubbed_from_the_command_log() {
         logged.contains("admin"),
         "non-secret argument kept:\n{logged}"
     );
-    for secret in [PASSWORD, TARGET_PASSWORD, "24@dc01", "Wint3r"] {
-        assert!(!logged.contains(secret), "{secret} in the log:\n{logged}");
+    let secrets = [PASSWORD, TARGET_PASSWORD, "24@dc01", "Wint3r"];
+    for (i, secret) in secrets.iter().enumerate() {
+        assert!(!logged.contains(secret), "secret {i} is in the log");
     }
 
     // A whole shell line as the command, with the password inside it.
