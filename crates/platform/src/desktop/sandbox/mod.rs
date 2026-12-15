@@ -613,10 +613,11 @@ impl SandboxManager {
 
     /// Execute a command in the sandbox
     ///
-    /// `known_secrets` (a credential injected into `cmd` by a differential-authz
-    /// identity run, pick#314) is threaded through so executors that log the
-    /// inner command can redact it BY VALUE from their tracing output (pick#335).
-    /// It does not affect execution.
+    /// `known_secrets` (the credentials in `cmd`: an injected differential-authz
+    /// identity, pick#314, or a tool's own password, hash, cookie or token) are
+    /// threaded through so executors that log the inner command can redact them
+    /// BY VALUE from their tracing output (pick#335). They do not affect
+    /// execution.
     pub async fn execute(
         &self,
         cmd: &str,

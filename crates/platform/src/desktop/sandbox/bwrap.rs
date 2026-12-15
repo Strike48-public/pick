@@ -102,9 +102,10 @@ impl BwrapExecutor {
 
     /// Execute a command inside the bwrap sandbox
     ///
-    /// `known_secrets` is a credential injected into `cmd` by a differential-authz
-    /// identity run (pick#314); it is used ONLY to redact the inner-command log
-    /// line below by value (pick#335). It does not affect execution.
+    /// `known_secrets` are the credentials in `cmd` (an injected
+    /// differential-authz identity, pick#314, or a tool's own password, hash,
+    /// cookie or token); they are used ONLY to redact the inner-command log
+    /// line below by value (pick#335). They do not affect execution.
     pub async fn execute(
         &self,
         cmd: &str,
