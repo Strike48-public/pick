@@ -5,7 +5,6 @@ use serde::Deserialize;
 use std::path::PathBuf;
 
 use crate::error::{Error, Result};
-use reqwest;
 
 /// A pre-approval OTT scoped to the user's personal tenant. `matrix_url` is the
 /// HTTPS API base used by the SDK for connector registration.
@@ -118,12 +117,7 @@ pub async fn pre_approve(api_url: &str, jwt: &str, connector_type: &str) -> Resu
     // always empty, even though the baked GraphQL client to the same host
     // succeeded. That surfaced as "pre-approve request failed: error sending
     // request" and the easy-mode retry card.
-    let client = reqwest::Client::builder()
-        .danger_accept_invalid_certs(super::insecure_tls())
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
-
-    let resp = client
+    let resp = super::studio_client()
         .post(&url)
         .header("Authorization", format!("Bearer {jwt}"))
         .json(&serde_json::json!({ "connector_type": connector_type }))

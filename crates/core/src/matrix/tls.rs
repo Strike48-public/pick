@@ -1,11 +1,101 @@
-//! The one place that decides whether TLS certificate checks are skipped.
+//! The one place that decides which certificates a Studio connection trusts.
 //!
-//! DEV ONLY, for the local mkcert dev cluster's self-signed chain. Every
-//! first-party HTTP client that talks to Studio calls [`insecure_tls`]; do not
-//! read the variables anywhere else, so that the release guard and the warning
-//! below cover every client.
+//! Every first-party client that talks to Studio is built here, so that a
+//! private CA (`MATRIX_TLS_CA_CERT`), the release guard and the warnings below
+//! cover all of them. Do not read the variables anywhere else.
+//!
+//! Skipping the checks ([`insecure_tls`]) is DEV ONLY, for the local mkcert dev
+//! cluster's self-signed chain.
 
 use std::sync::Once;
+
+use base64::Engine;
+
+const CA_CERT_VAR: &str = "MATRIX_TLS_CA_CERT";
+
+/// Builder for an HTTP client that talks to Studio.
+///
+/// Trusts the system store plus the certificates in `MATRIX_TLS_CA_CERT`, the
+/// same rule as the connector SDK.
+pub fn studio_client_builder() -> reqwest::ClientBuilder {
+    let builder = reqwest::Client::builder().danger_accept_invalid_certs(insecure_tls());
+    extra_ca_certs()
+        .iter()
+        .filter_map(|der| reqwest::Certificate::from_der(der).ok())
+        .fold(builder, reqwest::ClientBuilder::add_root_certificate)
+}
+
+/// HTTP client for Studio with no other options.
+pub fn studio_client() -> reqwest::Client {
+    studio_client_builder().build().unwrap_or_else(|e| {
+        tracing::warn!("could not build the Studio HTTP client, using defaults: {e}");
+        reqwest::Client::new()
+    })
+}
+
+/// TLS connector for the Studio WebSocket, with the same trust rule as
+/// [`studio_client_builder`].
+pub(super) fn studio_ws_connector(
+    insecure_tls: bool,
+) -> native_tls::Result<native_tls::TlsConnector> {
+    let mut builder = native_tls::TlsConnector::builder();
+    builder.danger_accept_invalid_certs(insecure_tls);
+    for der in extra_ca_certs() {
+        builder.add_root_certificate(native_tls::Certificate::from_der(&der)?);
+    }
+    builder.build()
+}
+
+/// The certificates in `MATRIX_TLS_CA_CERT`, DER encoded. Empty when the
+/// variable is unset or empty, or when the file is unusable (warns once).
+fn extra_ca_certs() -> Vec<Vec<u8>> {
+    static WARNED: Once = Once::new();
+
+    let Some(path) = std::env::var_os(CA_CERT_VAR).filter(|path| !path.is_empty()) else {
+        return Vec::new();
+    };
+    load_ca_bundle(path.as_ref()).unwrap_or_else(|reason| {
+        WARNED.call_once(|| {
+            tracing::warn!(
+                "{CA_CERT_VAR} is ignored for Studio requests, only the system certificates are \
+                 trusted: {}: {reason}",
+                path.to_string_lossy()
+            );
+        });
+        Vec::new()
+    })
+}
+
+/// Read a PEM bundle and check every certificate in it. One bad certificate
+/// rejects the file, so that a damaged bundle is never half used.
+///
+/// Decodes the PEM here because `native_tls::Certificate::from_pem` panics on
+/// iOS.
+fn load_ca_bundle(path: &std::path::Path) -> Result<Vec<Vec<u8>>, String> {
+    const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+    const END: &str = "-----END CERTIFICATE-----";
+
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&bytes);
+    let mut rest = text.as_ref();
+    let mut certs = Vec::new();
+    while let Some((_, block)) = rest.split_once(BEGIN) {
+        let (body, tail) = block
+            .split_once(END)
+            .ok_or("a certificate has no END line")?;
+        let body: String = body.split_whitespace().collect();
+        let der = base64::engine::general_purpose::STANDARD
+            .decode(body)
+            .map_err(|e| format!("invalid certificate: {e}"))?;
+        native_tls::Certificate::from_der(&der).map_err(|e| format!("invalid certificate: {e}"))?;
+        certs.push(der);
+        rest = tail;
+    }
+    if certs.is_empty() {
+        return Err("no PEM certificate found".to_string());
+    }
+    Ok(certs)
+}
 
 /// The flag compiled into this binary, or `None` in a release build.
 ///
@@ -123,6 +213,94 @@ mod tests {
         let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
         assert_eq!(log.matches("verification is DISABLED").count(), 1, "{log}");
         assert!(log.contains("WARN"), "{log}");
+    }
+
+    /// A self-signed certificate. Its key was never kept.
+    const CA_PEM: &str = "\
+-----BEGIN CERTIFICATE-----\n\
+MIIBZDCCAQqgAwIBAgIUKwawoHg9TSEN+lsH4uLoOt3iolswCgYIKoZIzj0EAwIw\n\
+FzEVMBMGA1UEAwwMUGljayB0ZXN0IENBMCAXDTI2MTIxNDIzMzkzNFoYDzIxMjYx\n\
+MTIwMjMzOTM0WjAXMRUwEwYDVQQDDAxQaWNrIHRlc3QgQ0EwWTATBgcqhkjOPQIB\n\
+BggqhkjOPQMBBwNCAASYiEHXY94ewdP28YfDiju+oxYAeSDO+dHG4Xe7TzNzvZGj\n\
+rziSM4Y/IsywIxgyGCcd+Ro8gVZtfcYJH7m8JoYFozIwMDAdBgNVHQ4EFgQUQfaE\n\
+gMCrkLIG7WLfDrGW2wQvM4cwDwYDVR0TAQH/BAUwAwEB/zAKBggqhkjOPQQDAgNI\n\
+ADBFAiEAvFcVno0GFm09oYtJv+mc/DkgB5RdyXbC3fyrpBfqGsICIGu6d2V0Fn75\n\
+DPuNr2zDuRBelhYnMd9NBBTjxziYZFla\n\
+-----END CERTIFICATE-----\n\
+";
+    const GARBAGE: &str = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+
+    fn bundle(content: &str) -> Result<Vec<Vec<u8>>, String> {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("ca.pem");
+        std::fs::write(&file, content).unwrap();
+        load_ca_bundle(&file)
+    }
+
+    #[test]
+    fn ca_bundle_yields_every_certificate() {
+        let one = bundle(CA_PEM).unwrap();
+        assert_eq!(one.len(), 1);
+
+        let commented = format!("# Corp CA\n{CA_PEM}\n# Second CA\n{CA_PEM}");
+        for content in [commented.replace('\n', "\r\n"), commented] {
+            let two = bundle(&content).unwrap();
+            assert_eq!(two, [one[0].clone(), one[0].clone()], "{content:?}");
+        }
+    }
+
+    #[test]
+    fn unusable_ca_file_is_an_error() {
+        assert!(load_ca_bundle(Path::new("/nonexistent/ca.pem")).is_err());
+
+        let unterminated = CA_PEM.split("-----END").next().unwrap();
+        for (content, reason) in [
+            (String::new(), "no PEM certificate found"),
+            ("not a certificate".to_string(), "no PEM certificate found"),
+            (unterminated.to_string(), "no END line"),
+            (GARBAGE.to_string(), "invalid certificate"),
+            (GARBAGE.replace("AAAA", "?"), "invalid certificate"),
+            (format!("{CA_PEM}{GARBAGE}"), "invalid certificate"),
+            (format!("{CA_PEM}{unterminated}"), "no END line"),
+        ] {
+            let err = bundle(&content).unwrap_err();
+            assert!(err.contains(reason), "{content:?}: {err}");
+        }
+    }
+
+    /// A client built elsewhere would ignore `MATRIX_TLS_CA_CERT`.
+    #[test]
+    fn studio_clients_are_built_in_this_file_only() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut files = vec![root.join("crates/core/src/onboarding.rs")];
+        for dir in ["crates/core/src/matrix", "crates/ui/src"] {
+            rust_sources(&root.join(dir), &mut files);
+        }
+        assert!(files.len() > 50, "scanned only {} files", files.len());
+
+        let offenders: Vec<_> = files
+            .iter()
+            .filter(|path| !path.ends_with("matrix/tls.rs"))
+            .filter(|path| {
+                let source: String = std::fs::read_to_string(path)
+                    .unwrap()
+                    .split_whitespace()
+                    .collect();
+                [
+                    "Client::builder()",
+                    "Client::new()",
+                    "ClientBuilder::new()",
+                    "TlsConnector::builder()",
+                    "TlsConnector::new()",
+                ]
+                .iter()
+                .any(|call| source.contains(call))
+            })
+            .collect();
+        assert!(
+            offenders.is_empty(),
+            "use matrix::studio_client() or matrix::studio_client_builder() instead: {offenders:?}"
+        );
     }
 
     /// Three copies of this logic once drifted, and two of them let a release

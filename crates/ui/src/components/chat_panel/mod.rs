@@ -541,7 +541,7 @@ pub fn ChatPanel(props: ChatPanelProps) -> Element {
     };
 
     // Shared base client — created once, reuses the reqwest connection pool.
-    // Avoids repeated Client::builder() calls (which can fail on Windows).
+    // Avoids building a client repeatedly (which can fail on Windows).
     let base_client = use_hook({
         let api_url = api_url.clone();
         move || Arc::new(MatrixChatClient::new(api_url))

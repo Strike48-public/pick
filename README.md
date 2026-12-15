@@ -279,6 +279,7 @@ Environment variables (standalone):
 | `STRIKE48_TLS` | `true` or `false` |
 | `CONNECTOR_NAME` | Gateway identity name (default: `pentest-connector`). Set a unique name per host to get a dedicated agent view instead of round-robin. |
 | `MATRIX_TLS_INSECURE` | Accept self-signed certs |
+| `MATRIX_TLS_CA_CERT` | Path to a PEM file with extra CA certificates to trust, for a private CA or a TLS-inspecting proxy |
 | `STRIKEHUB_SOCKET` | Unix socket path (set by StrikeHub) |
 
 ### Desktop

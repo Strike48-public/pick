@@ -42,10 +42,9 @@ pub async fn fetch_matrix_token_from(matrix_url: &str) -> crate::error::Result<S
     })?;
     let base = super::normalize_url(matrix_url);
 
-    let client = reqwest::Client::builder()
+    let client = super::studio_client_builder()
         .cookie_store(true)
         .redirect(reqwest::redirect::Policy::none())
-        .danger_accept_invalid_certs(super::insecure_tls())
         .build()
         .map_err(|e| crate::error::Error::Matrix(e.to_string()))?;
 

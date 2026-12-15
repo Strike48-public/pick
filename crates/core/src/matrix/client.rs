@@ -3,7 +3,6 @@
 use async_trait::async_trait;
 use serde::Deserialize;
 
-use super::insecure_tls;
 use super::types::*;
 
 // ---------------------------------------------------------------------------
@@ -18,19 +17,15 @@ pub struct MatrixChatClient {
 
 impl MatrixChatClient {
     pub fn new(api_url: impl Into<String>) -> Self {
-        let client = reqwest::Client::builder()
-            .danger_accept_invalid_certs(insecure_tls())
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             api_url: api_url.into(),
-            client,
+            client: super::studio_client(),
             auth_token: None,
         }
     }
 
     /// Create a new client that reuses the underlying HTTP connection pool
-    /// from `other`. Avoids repeated `reqwest::Client::builder()` calls that
+    /// from `other`. Avoids building a client repeatedly, which
     /// can fail on Windows and wastes file descriptors elsewhere.
     pub fn from_shared(other: &Self, api_url: impl Into<String>) -> Self {
         Self {
