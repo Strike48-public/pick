@@ -1030,6 +1030,36 @@ fn scrub_linpeas_line(line: &str) -> String {
     scrub.lm_hash.replace_all(&s, marker).into_owned()
 }
 
+/// `account` (`[domain/]user[:password]`) with the password masked. A domain
+/// or user name cannot contain `:`, so the password is everything after the
+/// first one, whatever characters it holds.
+fn mask_account_password(account: &str) -> String {
+    match account.split_once(':') {
+        Some((user, password)) if !password.is_empty() => {
+            format!("{user}:{}", pentest_core::provenance::REDACTION)
+        }
+        _ => account.to_string(),
+    }
+}
+
+/// A remote-execution target (`[[domain/]user[:password]@]host`) that is safe
+/// to publish. `redact` only knows userinfo behind a `scheme://`, which an
+/// impacket target does not have, so the password is masked by its position.
+/// The host follows the LAST `@`, as a password can contain one.
+pub(crate) fn safe_remote_target(target: &str) -> String {
+    let masked = match target.rsplit_once('@') {
+        Some((account, host)) => format!("{}@{host}", mask_account_password(account)),
+        None => target.to_string(),
+    };
+    pentest_core::provenance::redact(&masked)
+}
+
+/// A GetUserSPNs target (`domain/user[:password]`) that is safe to publish. It
+/// has no host, so an `@` in it belongs to the password.
+pub(crate) fn safe_account_target(target: &str) -> String {
+    pentest_core::provenance::redact(&mask_account_password(target))
+}
+
 /// Build a minimal, redacted provenance for a post-exploit tool. The raw
 /// response excerpt is deliberately empty: post-exploit output carries secrets
 /// (passwords, hashes, tickets, shell output) that the pattern-based
@@ -1132,7 +1162,7 @@ pub fn evidence_from_john(data: &Value, provenance: Provenance) -> Vec<EvidenceN
 /// every node field.
 pub fn evidence_from_secretsdump(data: &Value, provenance: Provenance) -> Vec<EvidenceNode> {
     let target = data["target"].as_str().unwrap_or("unknown");
-    let safe_target = pentest_core::provenance::redact(target);
+    let safe_target = safe_remote_target(target);
 
     let Some(creds) = data["credentials"].as_array() else {
         return Vec::new();
@@ -1178,7 +1208,7 @@ pub fn evidence_from_secretsdump(data: &Value, provenance: Provenance) -> Vec<Ev
 /// ticket hashes are withheld from every node field.
 pub fn evidence_from_getuserspns(data: &Value, provenance: Provenance) -> Vec<EvidenceNode> {
     let target = data["target"].as_str().unwrap_or("unknown");
-    let safe_target = pentest_core::provenance::redact(target);
+    let safe_target = safe_account_target(target);
     let count = data["count"].as_u64().unwrap_or(0);
 
     if count == 0 {
@@ -1263,7 +1293,7 @@ pub fn evidence_from_lateral_exec(
         .as_str()
         .or_else(|| data["host"].as_str())
         .unwrap_or("unknown");
-    let safe_target = pentest_core::provenance::redact(target);
+    let safe_target = safe_remote_target(target);
 
     let generic = vec![GenericFinding {
         node_type: "finding".to_string(),
@@ -1292,6 +1322,32 @@ pub fn evidence_from_lateral_exec(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn safe_remote_target_masks_only_the_password() {
+        for (target, expected) in [
+            ("CORP/admin:pw@dc01", "CORP/admin:<REDACTED>@dc01"),
+            ("admin:p@s:s/w d@10.0.0.5", "admin:<REDACTED>@10.0.0.5"),
+            ("CORP/admin:x://y@dc01", "CORP/admin:<REDACTED>@dc01"),
+            ("CORP/admin@dc01", "CORP/admin@dc01"),
+            ("CORP/admin:@dc01", "CORP/admin:@dc01"),
+            ("10.0.0.5:445", "10.0.0.5:445"),
+            ("fe80::1", "fe80::1"),
+        ] {
+            assert_eq!(safe_remote_target(target), expected);
+        }
+    }
+
+    #[test]
+    fn safe_account_target_masks_everything_after_the_user() {
+        for (target, expected) in [
+            ("corp.local/svc:pw", "corp.local/svc:<REDACTED>"),
+            ("corp.local/svc:p@ss", "corp.local/svc:<REDACTED>"),
+            ("corp.local/svc", "corp.local/svc"),
+        ] {
+            assert_eq!(safe_account_target(target), expected);
+        }
+    }
 
     // NOTE: Tests that interact with the global PENDING_EVIDENCE static hold
     // `lock_evidence_buffer_for_test()` so they serialize under the parallel
