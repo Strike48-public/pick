@@ -40,6 +40,7 @@ pub mod terminal;
 pub mod theme_loader;
 pub mod timeout;
 pub mod tool_connector;
+pub mod tool_secrets;
 pub mod tools;
 pub mod ui_log;
 pub mod url_validation;

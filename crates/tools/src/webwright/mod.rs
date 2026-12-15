@@ -387,7 +387,8 @@ impl PentestTool for WebwrightTool {
                     timeout_secs,
                     t0.elapsed().as_secs_f32()
                 );
-                let r = run_subprocess(&plan, &platform).await?;
+                let r = run_subprocess(&plan, &platform, env_export_secrets(session_token))
+                    .await?;
                 tracing::info!(
                     "[webwright] subprocess exited: code={} stdout_len={} stderr_len={} ({:.1}s elapsed)",
                     r.exit_code,
@@ -575,19 +576,40 @@ fn looks_like_uuid_or_timestamp(s: &str) -> bool {
     false
 }
 
+/// The values in [`build_env_exports`] that must not reach the command log:
+/// the session token and the provider keys forwarded from the environment.
+fn env_export_secrets(session_token: Option<&str>) -> Vec<String> {
+    session_token
+        .map(str::to_string)
+        .into_iter()
+        .chain(
+            ["OPENAI_API_KEY", "ANTHROPIC_API_KEY"]
+                .iter()
+                .filter_map(|var| std::env::var(var).ok()),
+        )
+        .filter(|value| !value.is_empty())
+        .collect()
+}
+
 /// Run the plan as a one-shot subprocess (`bash -c <plan.shell_command_line>`).
 ///
 /// This is the fallback path when the sidecar can't be spawned or is disabled
 /// via `WEBWRIGHT_SIDECAR=0`. No live progress, no warm browser — just exec and
 /// collect the final stdout/stderr.
+///
+/// The command line carries `secrets` in its env exports, so they are scoped
+/// for the command layer to scrub from its log lines (pick#685).
 async fn run_subprocess(
     plan: &ExecutionPlan,
     platform: &impl CommandExec,
+    secrets: Vec<String>,
 ) -> Result<pentest_platform::CommandResult> {
     let args = ["-c", plan.shell_command_line.as_str()];
-    platform
-        .execute_command("bash", &args, Duration::from_secs(plan.timeout_secs))
-        .await
+    pentest_core::tool_secrets::scope(
+        secrets,
+        platform.execute_command("bash", &args, Duration::from_secs(plan.timeout_secs)),
+    )
+    .await
 }
 
 /// Map a subprocess-path exit status onto the machine-readable completion
@@ -971,6 +993,54 @@ mod tests {
         // Above the floor: subtraction wins.
         assert!(effective_timeout_secs(120) >= floor);
         assert_eq!(effective_timeout_secs(120), 110);
+    }
+
+    /// Records the tool secrets in scope when a command is run.
+    #[derive(Default)]
+    struct RecordSecrets(std::sync::Mutex<Vec<String>>);
+
+    #[async_trait]
+    impl CommandExec for RecordSecrets {
+        async fn execute_command(
+            &self,
+            _cmd: &str,
+            _args: &[&str],
+            _timeout: Duration,
+        ) -> Result<pentest_platform::CommandResult> {
+            *self.0.lock().unwrap() = pentest_core::tool_secrets::current();
+            Ok(pentest_platform::CommandResult::success(
+                String::new(),
+                String::new(),
+                0,
+                0,
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn subprocess_scopes_the_session_token_for_the_command_log() {
+        // The session token is exported inside the `bash -c` line the command
+        // layer logs, and it is not a tool parameter, so it is scoped here.
+        let workspace = make_workspace().await;
+        let token = "fake-session-token-123";
+        let plan = build_execution_plan(PlanInputs {
+            mode: WebwrightMode::Explore,
+            start_url: "https://target.example",
+            task: "map the login flow",
+            script: "",
+            workspace: &workspace,
+            env_exports: &build_env_exports(Some(token)),
+            timeout_secs: 60,
+            max_steps: 5,
+        });
+        let platform = RecordSecrets::default();
+        run_subprocess(&plan, &platform, env_export_secrets(Some(token)))
+            .await
+            .unwrap();
+        assert!(
+            platform.0.lock().unwrap().iter().any(|s| s == token),
+            "session token not in scope"
+        );
     }
 
     #[tokio::test]

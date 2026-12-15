@@ -102,15 +102,16 @@ impl BwrapExecutor {
 
     /// Execute a command inside the bwrap sandbox
     ///
-    /// `known_secret` is a credential injected into `cmd` by a differential-authz
-    /// identity run (pick#314); it is used ONLY to redact the inner-command log
-    /// line below by value (pick#335). It does not affect execution.
+    /// `known_secrets` are the credentials in `cmd` (an injected
+    /// differential-authz identity, pick#314, or a tool's own password, hash,
+    /// cookie or token); they are used ONLY to redact the inner-command log
+    /// line below by value (pick#335). They do not affect execution.
     pub async fn execute(
         &self,
         cmd: &str,
         timeout: Duration,
         working_dir: Option<&Path>,
-        known_secret: Option<&str>,
+        known_secrets: &[&str],
     ) -> SandboxResult<CommandResult> {
         let rootfs = self.config.rootfs_dir();
         if !rootfs.join("bin").join("sh").exists() {
@@ -200,7 +201,7 @@ impl BwrapExecutor {
         // pattern as defense in depth; non-secret structure stays visible.
         tracing::info!(
             "[bwrap::execute] inner cmd passed to /bin/bash -c (redacted): {:?}",
-            pentest_core::provenance::redact_arg(cmd, known_secret)
+            pentest_core::provenance::redact_arg(cmd, known_secrets)
         );
 
         let mut command = Command::new("bwrap");
@@ -220,23 +221,49 @@ impl BwrapExecutor {
         // Redact captured child output before logging (pick#335 review:
         // on an identity run curl -v reflects the injected Authorization
         // header into stderr, landing in the same sinks as argv logs).
-        let stdout_head = &output.stdout[..output.stdout.floor_char_boundary(500)];
-        let stderr_head = &output.stderr[..output.stderr.floor_char_boundary(500)];
+        let stdout_head = log_head(&output.stdout, known_secrets);
+        let stderr_head = log_head(&output.stderr, known_secrets);
         tracing::info!(
             "[bwrap::execute] exit_code={} timed_out={} stdout_len={} stderr_len={} stdout={:?} stderr={:?}",
             output.exit_code,
             output.timed_out,
             output.stdout.len(),
             output.stderr.len(),
-            pentest_core::provenance::redact_arg(stdout_head, known_secret),
-            pentest_core::provenance::redact_arg(stderr_head, known_secret),
+            stdout_head,
+            stderr_head,
         );
         Ok(output.into_result(start))
     }
 }
 
+/// The first 500 bytes of command output, redacted, for the log line.
+///
+/// The scrub runs on a window long enough to hold any known secret that starts
+/// before the cut, and the cut comes after it, so a secret that straddles the
+/// cut is not left behind as an unmatched prefix (pick#685).
+fn log_head(output: &str, known_secrets: &[&str]) -> String {
+    const HEAD: usize = 500;
+    let longest = known_secrets.iter().map(|s| s.len()).max().unwrap_or(0);
+    let window = &output[..output.floor_char_boundary(HEAD + longest)];
+    let scrubbed = pentest_core::provenance::redact_arg(window, known_secrets);
+    scrubbed[..scrubbed.floor_char_boundary(HEAD)].to_string()
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn log_head_scrubs_a_secret_that_straddles_the_cut() {
+        let secret = "Summer2024x";
+        // Spaced filler: one unbroken run would itself match the long-token
+        // pattern and be replaced.
+        let filler = "ab ".repeat(165);
+        let output = format!("{filler}{secret} and more");
+        let head = super::log_head(&output, &[secret]);
+        assert!(head.starts_with(&filler), "filler kept: {head}");
+        assert!(!head.contains("Summ"), "secret prefix survived: {head}");
+        assert_eq!(head.len(), 500, "still cut at 500 bytes");
+    }
+
     use super::*;
 
     #[tokio::test]

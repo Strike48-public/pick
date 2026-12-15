@@ -425,15 +425,15 @@ impl CommandExec for DesktopPlatform {
         command::execute_command_in_dir(cmd, args, timeout, working_dir).await
     }
 
-    async fn execute_command_with_secret(
+    async fn execute_command_with_secrets(
         &self,
         cmd: &str,
         args: &[&str],
         timeout: Duration,
         working_dir: Option<&std::path::Path>,
-        known_secret: Option<&str>,
+        known_secrets: &[&str],
     ) -> Result<CommandResult> {
-        command::execute_command_in_dir_redacted(cmd, args, timeout, working_dir, known_secret)
+        command::execute_command_in_dir_redacted(cmd, args, timeout, working_dir, known_secrets)
             .await
     }
 }
