@@ -245,6 +245,7 @@ impl BaseConnector for ToolConnector {
                     ctx = ctx.with_matrix_client(matrix_client);
                 }
 
+                let secrets = crate::tool_secrets::from_params(&params);
                 let tools = self.tools.read().await;
                 let result = match tools.execute(&tool_name, params, &ctx).await {
                     Ok(result) => result,
@@ -253,7 +254,7 @@ impl BaseConnector for ToolConnector {
                     Err(e) => crate::tools::ToolResult::error(e.chain()),
                 };
                 let duration_ms = start.elapsed().as_millis() as u64;
-                crate::failure_fields::log_tool_result(&tool_name, duration_ms, &result);
+                crate::failure_fields::log_tool_result(&tool_name, duration_ms, &result, &secrets);
 
                 let result_json = serde_json::to_value(&result).unwrap_or(Value::Null);
                 Ok(result_json)
@@ -360,6 +361,7 @@ mod tests {
 
     /// Fails as a probe the way `execute_command` does: the process ran, so
     /// the tool returns `Ok`, but it exited nonzero with the cause on stderr.
+    /// Called with a password, it repeats it there, as some login tools do.
     struct FailedProbeTool;
 
     #[async_trait]
@@ -373,10 +375,14 @@ mod tests {
         fn schema(&self) -> ToolSchema {
             ToolSchema::new("failed_probe_tool", "A tool whose probe exits nonzero")
         }
-        async fn execute(&self, _params: Value, _ctx: &ToolContext) -> ToolFnResult<ToolResult> {
+        async fn execute(&self, params: Value, _ctx: &ToolContext) -> ToolFnResult<ToolResult> {
+            let stderr = match params["password"].as_str() {
+                Some(password) => format!("login failed: admin {password}"),
+                None => "nmap: connection refused".to_string(),
+            };
             Ok(ToolResult::success(serde_json::json!({
                 "stdout": "",
-                "stderr": "nmap: connection refused",
+                "stderr": stderr,
                 "exit_code": 2,
                 "timed_out": false,
             }))
@@ -628,6 +634,38 @@ mod tests {
                 "missing {expected} in {failure_line}"
             );
         }
+    }
+
+    /// The failure line is written after the tool's credential scope ends, so
+    /// this hop has to hand the credentials to it (pick#335).
+    #[tokio::test]
+    async fn failure_line_hides_the_password_the_tool_was_called_with() {
+        use crate::logging::test_support::Capture;
+        use tracing_subscriber::{fmt, prelude::*};
+
+        let capture = Capture::default();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::registry()
+                .with(fmt::layer().with_ansi(false).with_writer(capture.clone())),
+        );
+        // See failed_probe_line_carries_exit_code_and_stderr_tail.
+        tracing::callsite::rebuild_interest_cache();
+
+        test_connector()
+            .execute_with_context(
+                serde_json::json!({
+                    "tool": "failed_probe_tool",
+                    "parameters": {"password": "Summer2024x"},
+                }),
+                None,
+                &HashMap::new(),
+            )
+            .await
+            .expect("hop returns Ok(ToolResult) even when the tool fails");
+
+        let output = capture.contents();
+        assert!(output.contains("login failed: admin"), "no failure line");
+        assert!(!output.contains("Summer2024x"), "password in the log");
     }
 
     async fn connector_result(context: &HashMap<String, String>, tool: &str) -> Value {
