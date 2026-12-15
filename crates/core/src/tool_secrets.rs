@@ -79,6 +79,32 @@ fn userinfo_password(value: &str) -> Option<&str> {
     (!password.is_empty()).then_some(password)
 }
 
+/// The passwords an impacket `target` can hold. The tools take
+/// `[[domain/]user[:password]@]host`, and GetUserSPNs takes
+/// `domain/user[:password]` with no host. Nothing in the value says which one
+/// it is, so `corp/alice:a@b` yields both `a` and `a@b`: losing a host from a
+/// log line is better than logging a password. Unlike [`userinfo_password`]
+/// this allows whitespace, since the value is a target and not prose.
+fn target_passwords(target: &str) -> Vec<String> {
+    if target.contains("://") {
+        return userinfo_password(target)
+            .map(str::to_string)
+            .into_iter()
+            .collect();
+    }
+    let Some((account, rest)) = target.split_once(':') else {
+        return Vec::new();
+    };
+    let mut passwords = Vec::new();
+    if let Some((password, _host)) = rest.rsplit_once('@') {
+        passwords.push(password.to_string());
+    }
+    if account.contains('/') {
+        passwords.push(rest.to_string());
+    }
+    passwords
+}
+
 fn collect(value: &Value, under_secret_key: bool, out: &mut Vec<String>) {
     match value {
         Value::String(s) if under_secret_key => out.push(s.clone()),
@@ -89,16 +115,19 @@ fn collect(value: &Value, under_secret_key: bool, out: &mut Vec<String>) {
             .for_each(|item| collect(item, under_secret_key, out)),
         // Everything under a credential key is a credential, at any depth
         // (`"cookies": {"session": "..."}`).
-        Value::Object(map) => map
-            .iter()
-            .for_each(|(key, item)| collect(item, under_secret_key || is_secret_param(key), out)),
+        Value::Object(map) => map.iter().for_each(|(key, item)| match item {
+            Value::String(s) if key == "target" && !under_secret_key => {
+                out.extend(target_passwords(s));
+            }
+            _ => collect(item, under_secret_key || is_secret_param(key), out),
+        }),
         _ => {}
     }
 }
 
 /// The credential values in a tool's parameters: every string under a
 /// credential key (`password`, `hashes`, `cookie`, `api_token`, ...), at any
-/// depth, and the password inside any `user:password@host` string.
+/// depth, and the password inside a `target` or any `user:password@host` string.
 #[must_use]
 pub fn from_params(params: &Value) -> Vec<String> {
     let mut secrets = Vec::new();
@@ -154,9 +183,47 @@ mod tests {
     #[test]
     fn takes_the_password_out_of_a_user_password_at_host_target() {
         let params = json!({"target": "CORP/admin:Pa:ss@word@10.0.0.5"});
-        assert_eq!(from_params(&params), ["Pa:ss@word"]);
+        assert_eq!(from_params(&params), ["Pa:ss@word", "Pa:ss@word@10.0.0.5"]);
         let url = json!({"url": "http://admin:hunter22@10.0.0.5/login"});
         assert_eq!(from_params(&url), ["hunter22"]);
+        let url_target = json!({"target": "http://admin:hunter22@10.0.0.5/login"});
+        assert_eq!(from_params(&url_target), ["hunter22"]);
+    }
+
+    /// Both readings of `domain/user:a@b` count: a password and a host, or a
+    /// password with an `@` in it and no host (the GetUserSPNs shape).
+    #[test]
+    fn takes_the_password_out_of_every_impacket_target_shape() {
+        let cases = [
+            ("corp.local/alice:hunter22", "hunter22"),
+            ("corp.local/alice:P@ssw0rd", "P@ssw0rd"),
+            ("corp.local/alice:correct horse", "correct horse"),
+            ("CORP/admin:correct horse@10.0.0.5", "correct horse"),
+            ("CORP/John Smith:hunter22@10.0.0.5", "hunter22"),
+            ("admin:correct horse@10.0.0.5", "correct horse"),
+        ];
+        for (i, (target, password)) in cases.iter().enumerate() {
+            let secrets = from_params(&json!({"target": target}));
+            assert!(secrets.iter().any(|s| s == password), "target {i}: missed");
+        }
+    }
+
+    #[test]
+    fn leaves_targets_without_a_password_alone() {
+        for target in [
+            "10.0.0.5:8080",
+            "10.0.0.0/24",
+            "http://10.0.0.5:8080/admin",
+            "10.0.0.5:8080/login",
+            "corp.local/alice",
+            "CORP/admin@10.0.0.5",
+            "fe80::1/64",
+        ] {
+            assert!(
+                from_params(&json!({"target": target})).is_empty(),
+                "{target}"
+            );
+        }
     }
 
     #[test]

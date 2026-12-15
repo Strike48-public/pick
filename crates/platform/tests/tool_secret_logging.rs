@@ -132,6 +132,26 @@ async fn tool_credentials_are_scrubbed_from_the_command_log() {
         assert!(!logged.contains(secret), "secret {i} is in the log");
     }
 
+    // Impacket targets with no host after the password, and with a space in it.
+    let targets = [
+        ("corp.local/alice:Autumn2025x", "Autumn2025x"),
+        ("corp.local/alice:P@utumn2025x", "utumn2025x"),
+        ("CORP/admin:correct horse@dc01", "correct horse"),
+    ];
+    for (i, (target, secret)) in targets.iter().enumerate() {
+        registry
+            .execute(
+                "echo_login",
+                json!({"target": target}),
+                &ToolContext::default(),
+            )
+            .await
+            .unwrap();
+        let logged = capture.take();
+        assert!(logged.contains("executing directly"), "target {i}: no log");
+        assert!(!logged.contains(secret), "target {i}: password in the log");
+    }
+
     // A whole shell line as the command, with the password inside it.
     registry
         .execute(
