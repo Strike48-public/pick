@@ -585,6 +585,12 @@ pub struct PacketInfo {
     pub tcp_flags: Option<String>,
 }
 
+/// Output cap per stream (stdout, stderr) of a desktop command: 256 KB. The
+/// rest is drained and dropped so a chatty child never blocks on a full pipe.
+/// The result carries no flag for it, so a tool that must not pass cut output
+/// off as complete compares the stream length with this.
+pub const MAX_COMMAND_OUTPUT: usize = 256 * 1024;
+
 /// Command execution result
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommandResult {
