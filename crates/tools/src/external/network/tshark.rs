@@ -9,6 +9,7 @@ use pentest_core::tools::{
 };
 use pentest_platform::{get_platform, CommandExec, CommandResult, MAX_COMMAND_OUTPUT};
 use serde_json::{json, Map, Value};
+use std::path::Path;
 use std::time::Duration;
 
 use crate::external::install::ensure_tool_installed;
@@ -57,7 +58,9 @@ impl PentestTool for TsharkTool {
             .param(ToolParam::optional(
                 "capture_file",
                 ParamType::String,
-                "Path of a saved capture file (pcap, pcapng) to read instead of capturing live",
+                "Saved capture file (pcap, pcapng) to read instead of capturing live, as a path \
+                 relative to the workspace. With the sandbox on, files outside the workspace \
+                 cannot be read",
                 json!(""),
             ))
             .param(ToolParam::optional(
@@ -102,19 +105,24 @@ impl PentestTool for TsharkTool {
         vec![Platform::Desktop, Platform::Tui]
     }
 
-    async fn execute(&self, params: Value, _ctx: &ToolContext) -> Result<ToolResult> {
+    async fn execute(&self, params: Value, ctx: &ToolContext) -> Result<ToolResult> {
+        let workspace = ctx.workspace_path.clone();
         let result = execute_timed(|| async move {
-            let request = Request::from_params(&params)?;
+            let mut request = Request::from_params(&params)?;
+            if let (Source::File(file), Some(workspace)) = (&mut request.source, &workspace) {
+                *file = workspace_relative(file, workspace);
+            }
             let platform = get_platform();
             ensure_tool_installed(&platform, "tshark", "wireshark-cli").await?;
 
             let args = request.args();
             let args_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
             let result = platform
-                .execute_command(
+                .execute_command_in_dir(
                     "tshark",
                     &args_refs,
                     Duration::from_secs(request.timeout_secs),
+                    workspace.as_deref(),
                 )
                 .await?;
 
@@ -317,6 +325,15 @@ impl Request {
     }
 }
 
+/// A path inside the workspace, relative to it. tshark runs in the workspace,
+/// which the sandbox mounts elsewhere, so the host path does not exist there.
+/// Any other path is left as it is.
+fn workspace_relative(file: &str, workspace: &Path) -> String {
+    Path::new(file)
+        .strip_prefix(workspace)
+        .map_or_else(|_| file.to_string(), |p| p.to_string_lossy().into_owned())
+}
+
 /// Report a run that failed after some output (a damaged file, say) as failed,
 /// with the packets it did read still in `data`.
 fn fail_incomplete_run(mut result: ToolResult) -> ToolResult {
@@ -415,6 +432,18 @@ mod tests {
     fn a_file_without_a_filter_reads_one_packet_past_the_count() {
         let args = request(json!({"capture_file": "a.pcap", "count": 5})).args();
         assert_eq!(args, ["-r", "a.pcap", "-c", "6"]);
+    }
+
+    #[test]
+    fn a_path_inside_the_workspace_becomes_relative() {
+        let workspace = Path::new("/data/ws");
+        for (file, expected) in [
+            ("/data/ws/captures/a.pcap", "captures/a.pcap"),
+            ("captures/a.pcap", "captures/a.pcap"),
+            ("/data/ws-other/a.pcap", "/data/ws-other/a.pcap"),
+        ] {
+            assert_eq!(workspace_relative(file, workspace), expected);
+        }
     }
 
     #[test]

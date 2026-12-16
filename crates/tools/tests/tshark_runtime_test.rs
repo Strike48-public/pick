@@ -1,6 +1,7 @@
 //! Runs the real tshark on a generated capture file.
 //!
-//! Ignored by default because CI has no tshark. Run with:
+//! Ignored by default because CI has no tshark. It runs in the sandbox unless
+//! DISABLE_SANDBOX=true, and both ways have to pass. Run with:
 //! cargo test --package pentest-tools --test tshark_runtime_test -- --ignored
 
 use pentest_core::tools::{PentestTool, ToolContext, ToolResult};
@@ -49,27 +50,29 @@ fn write_pcap(path: &Path) {
     std::fs::write(path, pcap).expect("write the capture file");
 }
 
-async fn run(params: Value) -> ToolResult {
+async fn run(workspace: &Path, params: Value) -> ToolResult {
+    let ctx = ToolContext::default().with_workspace(workspace.to_path_buf());
     TsharkTool
-        .execute(params, &ToolContext::default())
+        .execute(params, &ctx)
         .await
         .expect("the tool returns a result")
 }
 
 #[tokio::test]
-#[ignore = "Requires tshark on the host"]
+#[ignore = "Requires tshark"]
 async fn tshark_reads_a_capture_file() {
-    pentest_platform::set_use_sandbox(false);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("t.pcap");
     write_pcap(&path);
-    let file = path.to_str().unwrap();
+    let file = "t.pcap";
+    let run = |params| run(dir.path(), params);
 
     let late = run(json!({"capture_file": file, "filter": "dns"})).await;
     assert_eq!(late.data["packet_count"], 1, "{late:?}");
     assert_eq!(late.data["truncated"], false);
 
-    let first = run(json!({"capture_file": file})).await;
+    // The host path of a file in the workspace works too.
+    let first = run(json!({"capture_file": path.to_str().unwrap()})).await;
     assert_eq!(first.data["packet_count"], 100);
     assert_eq!(first.data["truncated"], true);
 
