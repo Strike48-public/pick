@@ -270,7 +270,7 @@ reports from `name()` - the string an operator or the model invokes. See
 | `screenshot` | Native | Screen capture (base64 PNG) | No |
 | `traffic_capture` | Native | Network packet capture (PCAP); registered only when packet capture (libpcap/Npcap) is available | Yes |
 | `inject_test_evidence` | Native | Test tool for the three-agent pipeline (dev/test only, requires the `inject-test-evidence` build feature; never registered in release, pick#184) | No |
-| `tshark` | External | Network protocol analyzer | Yes |
+| `tshark` | External | Network protocol analyzer: reads a saved pcap or captures live; returns packets, chosen fields or statistics. A pcap has to be in the workspace when the sandbox is on | Live capture only |
 
 ### Session Management
 

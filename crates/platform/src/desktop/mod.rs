@@ -70,10 +70,6 @@ use pentest_core::error::Result;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 
-/// Output cap per stream (stdout, stderr): 256 KB. The rest is drained and
-/// dropped so a chatty child never blocks on a full pipe.
-const MAX_OUTPUT: usize = 256 * 1024;
-
 /// What a child process printed, and how it ended.
 pub(crate) struct ChildOutput {
     pub stdout: String,
@@ -189,7 +185,7 @@ async fn read_some<R: tokio::io::AsyncRead + Unpin>(
 }
 
 fn keep_capped(buf: &mut Vec<u8>, bytes: &[u8]) {
-    let room = MAX_OUTPUT.saturating_sub(buf.len());
+    let room = MAX_COMMAND_OUTPUT.saturating_sub(buf.len());
     buf.extend_from_slice(&bytes[..bytes.len().min(room)]);
 }
 
@@ -513,6 +509,6 @@ mod child_output_tests {
         .unwrap();
         assert!(!out.timed_out);
         assert_eq!(out.exit_code, 0);
-        assert_eq!(out.stdout.len(), MAX_OUTPUT);
+        assert_eq!(out.stdout.len(), MAX_COMMAND_OUTPUT);
     }
 }
