@@ -26,6 +26,7 @@ mod licenses_page;
 pub mod loading_spinner;
 mod log_filter_bar;
 mod matrix_rain;
+mod not_removed_notice;
 pub mod offline_screen;
 pub mod pane_boundary;
 pub mod postexploit_panel;
@@ -82,6 +83,7 @@ pub use postexploit_panel::PostExploitPanel;
 // #[cfg(feature = "liveview")]
 // pub use router::{Route, WorkspaceRouter};
 pub use icons::STRIKE48_SIDEBAR_LOGO_SVG;
+pub use not_removed_notice::{add_not_removed, report_start, NotRemovedNotice};
 pub use scroll_area::ScrollArea;
 pub use selectable_list::{ListItem, SelectableList};
 pub use session_uptime::SessionUptime;

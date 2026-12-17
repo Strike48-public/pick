@@ -47,6 +47,7 @@ mod tools;
 
 use crate::liveview_server::{start_liveview_server, LiveViewConfig, LiveViewHandle};
 use dashmap::DashMap;
+use pentest_core::capture_cleanup::NotRemoved;
 use pentest_core::config::ConnectorConfig;
 use pentest_core::state::ConnectorStatus;
 use pentest_core::terminal::TerminalLine;
@@ -1290,15 +1291,19 @@ impl LiveViewConnector {
         Ok(())
     }
 
-    /// Signal shutdown
-    pub fn shutdown(&self) {
+    /// Signal shutdown, remove the workspace and return what could not be
+    /// removed.
+    #[must_use = "the user has to be told about a file that was left behind"]
+    pub fn shutdown(&self) -> Vec<NotRemoved> {
         self.shutdown.store(true, Ordering::SeqCst);
         if let Some(handle) = &self.liveview_handle {
             handle.shutdown();
         }
         // Cleanup workspace
         if self.workspace_path.is_some() {
-            workspace::cleanup_workspace(&self.config.instance_id);
+            workspace::cleanup_workspace(&self.config.instance_id)
+        } else {
+            Vec::new()
         }
     }
 }
