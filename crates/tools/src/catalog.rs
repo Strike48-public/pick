@@ -195,7 +195,8 @@ fn collect_dependencies() -> BTreeMap<String, (ExternalDependency, Vec<String>)>
     deps
 }
 
-/// Probe whether a single binary is present on PATH.
+/// Probe whether a single binary is present: on PATH, or in native mode in the
+/// place its own installer uses.
 ///
 /// Uses the POSIX `command -v` shell builtin, not the `which` binary: the
 /// minimal BlackArch sandbox rootfs does not ship `which`, so a `which` probe
@@ -204,6 +205,9 @@ fn collect_dependencies() -> BTreeMap<String, (ExternalDependency, Vec<String>)>
 /// works in both the sandbox and on the host. The binary name is passed as a
 /// positional arg (`$1`), never interpolated, so no shell-escaping is needed.
 async fn binary_present(binary: &str) -> InstallState {
+    if crate::external::install::find_outside_path(binary).is_some() {
+        return InstallState::Installed;
+    }
     let platform = get_platform();
     match platform
         .execute_command(
