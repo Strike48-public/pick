@@ -203,7 +203,9 @@ impl Request {
     }
 
     fn args(&self) -> Vec<String> {
-        let mut builder = CommandBuilder::new();
+        // `-n`: the user's Wireshark preferences can turn on name resolution, and
+        // tshark then sends every address it sees to a DNS server.
+        let mut builder = CommandBuilder::new().flag("-n");
         let filter = self.filter.as_deref();
 
         match &self.source {
@@ -424,14 +426,14 @@ mod tests {
             json!({"capture_file": "a.pcap", "filter": "dns"}),
             json!({"capture_file": "a.pcap", "filter": "dns", "count": 100}),
         ] {
-            assert_eq!(request(params).args(), ["-r", "a.pcap", "-Y", "dns"]);
+            assert_eq!(request(params).args(), ["-n", "-r", "a.pcap", "-Y", "dns"]);
         }
     }
 
     #[test]
     fn a_file_without_a_filter_reads_one_packet_past_the_count() {
         let args = request(json!({"capture_file": "a.pcap", "count": 5})).args();
-        assert_eq!(args, ["-r", "a.pcap", "-c", "6"]);
+        assert_eq!(args, ["-n", "-r", "a.pcap", "-c", "6"]);
     }
 
     #[test]
@@ -449,10 +451,10 @@ mod tests {
     #[test]
     fn a_live_capture_is_always_bounded() {
         let live = request(json!({}));
-        assert_eq!(live.args(), ["-l", "-c", "100"]);
+        assert_eq!(live.args(), ["-n", "-l", "-c", "100"]);
         assert_eq!(live.timeout_secs, 60);
         let args = request(json!({"interface": "eth0", "filter": "dns", "count": 7})).args();
-        assert_eq!(args, ["-l", "-c", "7", "-i", "eth0", "-Y", "dns"]);
+        assert_eq!(args, ["-n", "-l", "-c", "7", "-i", "eth0", "-Y", "dns"]);
     }
 
     #[test]
@@ -464,7 +466,7 @@ mod tests {
             let args = request(json!({"capture_file": "a", "filter": "dns", "fields": fields}));
             assert_eq!(
                 args.args().join(" "),
-                "-r a -Y dns -T fields -E separator=/t -e ip.src -e dns.qry.name"
+                "-n -r a -Y dns -T fields -E separator=/t -e ip.src -e dns.qry.name"
             );
         }
     }
@@ -474,11 +476,11 @@ mod tests {
         let args = |params| request(params).args().join(" ");
         assert_eq!(
             args(json!({"capture_file": "a", "statistics": "protocol_hierarchy"})),
-            "-r a -q -z io,phs"
+            "-n -r a -q -z io,phs"
         );
         assert_eq!(
             args(json!({"capture_file": "a", "statistics": "tcp_conversations", "filter": "http"})),
-            "-r a -q -z conv,tcp,http"
+            "-n -r a -q -z conv,tcp,http"
         );
     }
 
