@@ -159,45 +159,7 @@ pub async fn execute_command_in_dir_redacted(
             redacted_args
         );
 
-        // Parity with the sandbox path, which runs `bash -c "<cmd> <args>"`:
-        // when `cmd` is a full shell line (pipes, redirects, globs, or just a
-        // command with spaces — the shape the execute_command tool passes,
-        // e.g. `ps aux | head -n 11`), run it through a shell so those work.
-        // Without this, Native/DISABLE_SANDBOX execution does `Command::new`
-        // on the whole string and fails instantly with ENOENT ("no such
-        // binary"). Bare-binary callers (`which`, the `sh -c ...` probes) have
-        // no shell metacharacters in `cmd`, so they keep direct argv exec and
-        // their positional-parameter semantics.
-        if needs_shell(cmd) {
-            let full_cmd = if args.is_empty() {
-                cmd.to_string()
-            } else {
-                let escaped: Vec<String> = args.iter().map(|a| shell_escape(a)).collect();
-                format!("{} {}", cmd, escaped.join(" "))
-            };
-            #[cfg(windows)]
-            {
-                return execute_command_direct(
-                    "cmd",
-                    &["/C", &full_cmd],
-                    timeout_duration,
-                    working_dir,
-                )
-                .await;
-            }
-            #[cfg(not(windows))]
-            {
-                return execute_command_direct(
-                    "sh",
-                    &["-c", &full_cmd],
-                    timeout_duration,
-                    working_dir,
-                )
-                .await;
-            }
-        }
-
-        return execute_command_direct(cmd, args, timeout_duration, working_dir).await;
+        return execute_on_host(cmd, args, timeout_duration, working_dir).await;
     }
 
     // Build the full command string
@@ -291,6 +253,50 @@ pub async fn execute_command_in_dir_redacted(
     };
 
     resolve_enabled_attempt(&loggable_cmd, attempt)
+}
+
+/// Run `cmd` on the host: directly when it is a program, through a shell when it
+/// is a shell line.
+async fn execute_on_host(
+    cmd: &str,
+    args: &[&str],
+    timeout_duration: Duration,
+    working_dir: Option<&Path>,
+) -> Result<CommandResult> {
+    // Parity with the sandbox path, which runs `bash -c "<cmd> <args>"`:
+    // when `cmd` is a full shell line (pipes, redirects, globs, or just a
+    // command with spaces - the shape the execute_command tool passes,
+    // e.g. `ps aux | head -n 11`), run it through a shell so those work.
+    // Without this, Native/DISABLE_SANDBOX execution does `Command::new`
+    // on the whole string and fails instantly with ENOENT ("no such
+    // binary"). Bare-binary callers (`which`, the `sh -c ...` probes) have
+    // no shell metacharacters in `cmd`, so they keep direct argv exec and
+    // their positional-parameter semantics.
+    if needs_shell(cmd) && !is_program_path(cmd) {
+        let full_cmd = if args.is_empty() {
+            cmd.to_string()
+        } else {
+            let escaped: Vec<String> = args.iter().map(|a| shell_escape(a)).collect();
+            format!("{} {}", cmd, escaped.join(" "))
+        };
+        #[cfg(windows)]
+        {
+            return execute_command_direct(
+                "cmd",
+                &["/C", &full_cmd],
+                timeout_duration,
+                working_dir,
+            )
+            .await;
+        }
+        #[cfg(not(windows))]
+        {
+            return execute_command_direct("sh", &["-c", &full_cmd], timeout_duration, working_dir)
+                .await;
+        }
+    }
+
+    execute_command_direct(cmd, args, timeout_duration, working_dir).await
 }
 
 /// The secrets the sandbox layer scrubs from the shell-escaped `full_cmd` it
@@ -562,6 +568,14 @@ fn needs_shell(cmd: &str) -> bool {
     })
 }
 
+/// True when `cmd` is the full path of an existing file. It runs directly even
+/// with a space or backslash in it (`C:\Program Files\...\tshark.exe`), which a
+/// shell would split.
+fn is_program_path(cmd: &str) -> bool {
+    let path = Path::new(cmd);
+    path.is_absolute() && path.is_file()
+}
+
 fn shell_escape(s: &str) -> String {
     if s.is_empty() {
         return "''".to_string();
@@ -595,6 +609,47 @@ mod tests {
         assert!(needs_shell("echo hi > out.txt"));
         assert!(needs_shell("cat /etc/hosts | grep localhost"));
         assert!(needs_shell("ls *.rs"));
+    }
+
+    /// Wireshark on Windows installs under `C:\Program Files`; a shell would
+    /// split that path at the space.
+    #[tokio::test]
+    async fn a_program_in_a_folder_with_a_space_runs_with_its_arguments() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("Program Files");
+        std::fs::create_dir(&folder).unwrap();
+        #[cfg(unix)]
+        let program = {
+            let program = folder.join("echo");
+            std::os::unix::fs::symlink("/bin/echo", &program).unwrap();
+            program
+        };
+        #[cfg(windows)]
+        let program = {
+            let program = folder.join("echo.bat");
+            std::fs::write(&program, "@echo %~1\r\n").unwrap();
+            program
+        };
+
+        let result = execute_on_host(
+            program.to_str().unwrap(),
+            &["two words"],
+            Duration::from_secs(30),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.exit_code, 0, "{result:?}");
+        assert_eq!(result.stdout.trim(), "two words");
+    }
+
+    #[tokio::test]
+    async fn a_shell_line_still_runs_in_a_shell() {
+        let result = execute_on_host("echo one && echo two", &[], Duration::from_secs(30), None)
+            .await
+            .unwrap();
+        let lines: Vec<&str> = result.stdout.lines().map(str::trim).collect();
+        assert_eq!(lines, ["one", "two"]);
     }
 
     #[test]

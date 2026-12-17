@@ -12,7 +12,7 @@ use serde_json::{json, Map, Value};
 use std::path::Path;
 use std::time::Duration;
 
-use crate::external::install::ensure_tool_installed;
+use crate::external::install::locate_tool;
 use crate::external::runner::{failure_detail, param_str_opt, CommandBuilder};
 use crate::util::param_u64;
 
@@ -113,13 +113,13 @@ impl PentestTool for TsharkTool {
                 *file = workspace_relative(file, workspace);
             }
             let platform = get_platform();
-            ensure_tool_installed(&platform, "tshark", "wireshark-cli").await?;
+            let program = locate_tool(&platform, "tshark", "wireshark-cli").await?;
 
             let args = request.args();
             let args_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
             let result = platform
                 .execute_command_in_dir(
-                    "tshark",
+                    &program,
                     &args_refs,
                     Duration::from_secs(request.timeout_secs),
                     workspace.as_deref(),
