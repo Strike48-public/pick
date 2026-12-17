@@ -19,9 +19,10 @@ use pentest_core::tools::ToolRegistry;
 use crate::auth_flow::{reduce, AuthEvent, AuthFlow};
 use crate::components::icons::MessageCircle;
 use crate::components::{
-    AppLayout, ChatPanel, ConfigForm, ConnectingScreen, ConnectingStep, Dashboard, EasyModeShell,
-    FileBrowser, InteractiveShell, NavPage, PostExploitPanel, SettingsPage, Terminal, ToolsPage,
-    WslInstallBanner, STRIKE48_SIDEBAR_LOGO_SVG,
+    add_not_removed, report_start, AppLayout, ChatPanel, ConfigForm, ConnectingScreen,
+    ConnectingStep, Dashboard, EasyModeShell, FileBrowser, InteractiveShell, NavPage,
+    NotRemovedNotice, PostExploitPanel, SettingsPage, Terminal, ToolsPage, WslInstallBanner,
+    STRIKE48_SIDEBAR_LOGO_SVG,
 };
 use crate::download_manager::is_blackarch_ready;
 use crate::logs_feed::use_ui_log_lines;
@@ -47,6 +48,10 @@ pub struct ConnectorAppConfig {
     pub shell_route_mode: ShellMode,
     /// If true, override default shell mode to `Proot` on first run (mobile).
     pub default_proot: bool,
+    /// Whether to remove imported captures that an earlier run left behind when
+    /// the app opens. Set it in every app that lets the user import a capture,
+    /// because it also takes the lock that protects an import from other copies.
+    pub remove_leftover_captures: bool,
     /// Whether to start the internal liveview server when connecting.
     pub start_liveview_server: bool,
     /// Whether to inject CSS via inline `<style>` elements in the RSX.
@@ -308,6 +313,19 @@ fn derive_api_url(host: &str, use_tls: bool) -> String {
 /// }
 /// ```
 pub fn connector_app(cfg: ConnectorAppConfig) -> Element {
+    // ---- leftover captures ----
+    // Before anything can connect or import. The lock in `running` keeps a
+    // second copy of Pick from removing a capture this one is reading.
+    let (_running, leftovers) = use_hook(|| {
+        if !cfg.remove_leftover_captures {
+            return (None, None);
+        }
+        let (running, not_removed) = pentest_core::capture_cleanup::start();
+        let text = report_start(&running, &not_removed);
+        (running.ok().map(Arc::new), text)
+    });
+    let not_removed_notice = use_signal(move || leftovers);
+
     // ---- sandbox availability ----
     // Whether a command-sandbox backend (bwrap/proot/docker/WSL) is usable on
     // this machine. Desktop supplies a blocking probe via the config hook; a
@@ -1068,7 +1086,8 @@ pub fn connector_app(cfg: ConnectorAppConfig) -> Element {
                 // connector.set(...) on reconnect and panics with AlreadyBorrowed.
                 let conn_arc = connector.peek().as_ref().cloned();
                 if let Some(conn) = conn_arc {
-                    conn.read().await.shutdown();
+                    let not_removed = conn.read().await.shutdown();
+                    add_not_removed(not_removed_notice, &not_removed);
                 }
             });
         }
@@ -1124,7 +1143,8 @@ pub fn connector_app(cfg: ConnectorAppConfig) -> Element {
                 // panicking with AlreadyBorrowed on a logout->reconnect race.
                 let conn_arc = connector.peek().as_ref().cloned();
                 if let Some(conn) = conn_arc {
-                    conn.read().await.shutdown();
+                    let not_removed = conn.read().await.shutdown();
+                    add_not_removed(not_removed_notice, &not_removed);
                 }
             });
         }
@@ -1248,6 +1268,7 @@ pub fn connector_app(cfg: ConnectorAppConfig) -> Element {
         {css_block}
 
         div { class: "{root_class}",
+            NotRemovedNotice { message: not_removed_notice }
             if easy_mode() {
                 {
                     let host = config.read().host.clone();

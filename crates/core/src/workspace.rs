@@ -4,6 +4,7 @@
 //! `~/.local/share/pentest-connector/workspaces/<instance_id>/`.
 //! Paths are sandboxed to prevent directory traversal attacks.
 
+use crate::capture_cleanup::{remove_imports, NotRemoved};
 use crate::error::{Error, Result};
 use std::path::{Path, PathBuf};
 
@@ -38,13 +39,28 @@ pub fn create_workspace(instance_id: &str) -> Result<PathBuf> {
     Ok(canonical)
 }
 
-/// Remove the workspace directory for the given instance ID.
-pub fn cleanup_workspace(instance_id: &str) {
-    let safe_id = sanitize_id(instance_id);
-    let workspace = workspace_root().join(&safe_id);
-    if workspace.exists() {
-        let _ = std::fs::remove_dir_all(&workspace);
+/// Remove the workspace directory for the given instance ID and return what
+/// could not be removed.
+#[must_use = "the user has to be told about a file that was left behind"]
+pub fn cleanup_workspace(instance_id: &str) -> Vec<NotRemoved> {
+    remove_workspace(&workspace_root().join(sanitize_id(instance_id)))
+}
+
+fn remove_workspace(workspace: &Path) -> Vec<NotRemoved> {
+    let source = match std::fs::remove_dir_all(workspace) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => error,
+        _ => return Vec::new(),
+    };
+    // That stops at the first failure, so an imported capture may be left only
+    // because another file was in the way.
+    let imports = remove_imports(workspace);
+    if !imports.is_empty() {
+        return imports;
     }
+    vec![NotRemoved {
+        path: workspace.to_path_buf(),
+        source,
+    }]
 }
 
 /// Resolve a user-provided path against the workspace directory.
@@ -112,5 +128,61 @@ fn safe_canonicalize(workspace: &Path, target: &Path) -> Result<PathBuf> {
         Err(Error::PermissionDenied(
             "Path escapes workspace boundary".to_string(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::capture_import::IMPORT_DIR;
+
+    #[test]
+    fn remove_workspace_deletes_everything_and_reports_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("pick");
+        std::fs::create_dir_all(workspace.join(IMPORT_DIR)).unwrap();
+        std::fs::write(workspace.join(IMPORT_DIR).join("a.pcap"), b"capture").unwrap();
+
+        assert!(remove_workspace(&workspace).is_empty());
+        assert!(!workspace.exists());
+        // Signing out after a disconnect finds no workspace.
+        assert!(remove_workspace(&workspace).is_empty());
+    }
+
+    #[test]
+    fn remove_workspace_reports_a_workspace_it_cannot_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        // Deleting a file as a folder fails on every platform, also as root.
+        let workspace = dir.path().join("pick");
+        std::fs::write(&workspace, b"").unwrap();
+
+        let not_removed = remove_workspace(&workspace);
+
+        assert_eq!(not_removed.len(), 1, "{not_removed:?}");
+        assert_eq!(not_removed[0].path, workspace);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_workspace_names_the_imported_capture_that_is_left() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        if dir.path().metadata().unwrap().uid() == 0 {
+            eprintln!("skipped: root can delete from a read-only folder");
+            return;
+        }
+        let workspace = dir.path().join("pick");
+        let imports = workspace.join(IMPORT_DIR);
+        std::fs::create_dir_all(&imports).unwrap();
+        let capture = imports.join("a.pcap");
+        std::fs::write(&capture, b"capture").unwrap();
+        std::fs::set_permissions(&imports, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let not_removed = remove_workspace(&workspace);
+
+        // Let the temporary folder be deleted.
+        std::fs::set_permissions(&imports, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(not_removed.len(), 1, "{not_removed:?}");
+        assert_eq!(not_removed[0].path, capture);
     }
 }

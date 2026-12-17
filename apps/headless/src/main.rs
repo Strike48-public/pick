@@ -264,7 +264,9 @@ async fn main() -> anyhow::Result<()> {
         tracing::info!("StrikeHub mode: serving liveview only (no Matrix URL configured)");
         tokio::signal::ctrl_c().await.ok();
         tracing::info!("Shutting down...");
-        connector.shutdown();
+        for left in connector.shutdown() {
+            tracing::error!("{left}");
+        }
     }
 
     // Flush any queued telemetry before exit so batched events survive termination.

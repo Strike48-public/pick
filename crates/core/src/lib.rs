@@ -5,6 +5,7 @@
 
 pub mod aggression;
 pub mod budget;
+pub mod capture_cleanup;
 pub mod capture_import;
 pub mod clipboard;
 pub mod config;

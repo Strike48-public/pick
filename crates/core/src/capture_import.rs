@@ -94,18 +94,23 @@ fn import_with_limit(
 /// One that stays inside the workspace is refused as well: the import, and the
 /// cleanup after it, would then work on another folder's files.
 fn import_dir(workspace: &Path) -> Result<PathBuf, ImportError> {
-    for folder in Path::new(IMPORT_DIR).ancestors() {
-        if !folder.as_os_str().is_empty() && workspace.join(folder).is_symlink() {
-            return Err(Error::PermissionDenied(format!(
-                "{} in the workspace is a link. Remove it and try again",
-                folder.display()
-            ))
-            .into());
-        }
+    if let Some(folder) = linked_folder(workspace) {
+        return Err(Error::PermissionDenied(format!(
+            "{} in the workspace is a link. Remove it and try again",
+            folder.display()
+        ))
+        .into());
     }
     let dir = resolve_path(workspace, IMPORT_DIR)?;
     std::fs::create_dir_all(&dir)?;
     Ok(dir)
+}
+
+/// The part of [`IMPORT_DIR`] that is a link, if any.
+pub(crate) fn linked_folder(workspace: &Path) -> Option<&'static Path> {
+    Path::new(IMPORT_DIR)
+        .ancestors()
+        .find(|folder| !folder.as_os_str().is_empty() && workspace.join(folder).is_symlink())
 }
 
 /// The extension that fits the content, or `None` when it is not a capture.
