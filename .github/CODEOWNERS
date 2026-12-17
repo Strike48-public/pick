@@ -3,7 +3,7 @@
 # This file asks for an external eyeball on the agent-hardening tripwire: a PR
 # that strips a C1-C3 control could also edit the doctor or its workflow in the
 # same change and still run green (Strike48-public/pick#453, V8). GitHub
-# requests the owner below as a reviewer on these two paths. This is advisory:
+# requests the owners below as reviewers on their paths. This is advisory:
 # the repository ruleset does not require code-owner review, so the request
 # does not block merge.
 #
@@ -12,3 +12,13 @@
 
 /scripts/agent-hardening-doctor.py             @cchao-devo
 /.github/workflows/agent-hardening-doctor.yml  @cchao-devo
+
+# Release gate for the Apple signing key (docs/RELEASE_SIGNING.md, "Who can
+# release"). The owners are the people in .github/release-approvers, so a
+# change to who can release, to the release workflow, to the gate scripts or
+# to this file is routed to them. Keep this list equal to that file.
+/.github/release-approvers                      @josh-devo @edbonddevo
+/.github/workflows/release.yml                  @josh-devo @edbonddevo
+/scripts/release/                               @josh-devo @edbonddevo
+/scripts/macos-sign-notarize.sh                 @josh-devo @edbonddevo
+/.github/CODEOWNERS                             @josh-devo @edbonddevo

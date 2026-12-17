@@ -174,7 +174,7 @@ Screenshot capture fails gracefully in headless CI environments (Wayland/X11 not
 | Helm Publish | Package Helm chart | PR, push, tags |
 | PII Check | Scan for sensitive data | PR, push |
 | Build proot | Build the pinned `openat2` proot binary | push, tags, manual |
-| Release | Build + publish release artifacts | push tags, manual |
+| Release | Build + publish release artifacts (macOS signing gated on the `apple-signing` environment, see docs/RELEASE_SIGNING.md) | manual dispatch only, by a listed approver |
 
 ### Build Time Expectations
 
