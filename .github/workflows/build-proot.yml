@@ -37,11 +37,15 @@ env:
   # Pinned termux/proot commit that carries the openat2 handling (#248 fix).
   # Pinned by full SHA so the build is reproducible and an upstream force-push
   # can't change what we ship. Verified at pin time: this ref references
-  # `openat2` across 13 files, including the syscall rewrite in
+  # `openat2` across 17 files, including the syscall rewrite in
   # src/syscall/enter.c and the per-arch sysnums-*.h tables — the code the old
   # proot-me v5.3.0 lacks. Bump deliberately (and re-verify) when adopting a
   # newer termux/proot.
-  TERMUX_PROOT_REF: "6c09638b65797997e33b218a42e5e2c7645cb788"
+  #
+  # Bumped from 6c09638b for #702: that commit held a read end of every pipe
+  # a guest closed until all writers were gone, so a writer whose reader had
+  # exited early blocked forever. termux/proot c9af65f5 bounds that.
+  TERMUX_PROOT_REF: "313522956f1b189a231ae26e06b345c323eb8f44"
 
 jobs:
   build:
@@ -114,6 +118,21 @@ jobs:
           echo "proot-rootfs-marker" > /tmp/rootfs/etc/hostname
           cp /tmp/openat2_probe /tmp/rootfs/tmp/openat2_probe
           ./proot-x86_64 -0 -r /tmp/rootfs /tmp/openat2_probe
+
+      # Early-exit reader smoke test (#702, x86_64 only for the same reason).
+      # The writer sends far more than a pipe buffer holds and the reader exits
+      # after 5 bytes. A correct proot lets the writer die of SIGPIPE and the
+      # pipeline ends at once. A proot that keeps its own read end of the pipe
+      # open leaves the writer blocked in write() forever, which is how sandbox
+      # setup stalled in mkinitcpio's post-transaction hook. `timeout` turns
+      # that hang into exit 124.
+      - name: Early-exit reader smoke test
+        if: matrix.arch == 'x86_64'
+        run: |
+          set -euo pipefail
+          timeout 30 ./proot-x86_64 -0 -r / /bin/sh -c \
+            'head -c 5000000 /dev/zero | head -c 5 >/dev/null' \
+            || { echo "ERROR: a writer whose reader exited early did not finish under proot (#702)"; exit 1; }
 
       - uses: actions/upload-artifact@v4
         with:
