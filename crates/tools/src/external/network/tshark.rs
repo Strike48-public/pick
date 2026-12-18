@@ -7,12 +7,12 @@ use pentest_core::tools::{
     execute_timed, ExternalDependency, ParamType, PentestTool, Platform, ToolCategory, ToolContext,
     ToolOutcome, ToolParam, ToolResult, ToolSchema,
 };
-use pentest_platform::{get_platform, CommandExec, CommandResult, MAX_COMMAND_OUTPUT};
+use pentest_platform::{get_platform, CommandResult, MAX_COMMAND_OUTPUT};
 use serde_json::{json, Map, Value};
 use std::path::Path;
 use std::time::Duration;
 
-use crate::external::install::locate_tool;
+use crate::external::install::{locate_tool, run_tool};
 use crate::external::runner::{failure_detail, param_str_opt, CommandBuilder};
 use crate::util::param_u64;
 
@@ -117,14 +117,14 @@ impl PentestTool for TsharkTool {
 
             let args = request.args();
             let args_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-            let result = platform
-                .execute_command_in_dir(
-                    &program,
-                    &args_refs,
-                    Duration::from_secs(request.timeout_secs),
-                    workspace.as_deref(),
-                )
-                .await?;
+            let result = run_tool(
+                &platform,
+                &program,
+                &args_refs,
+                Duration::from_secs(request.timeout_secs),
+                workspace.as_deref(),
+            )
+            .await?;
 
             request.interpret(&result)
         })
