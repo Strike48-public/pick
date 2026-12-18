@@ -7,8 +7,8 @@
 //! installed on the host system and skips pacman installation.
 
 use pentest_core::error::{Error, Result};
-use pentest_platform::CommandExec;
-use std::path::PathBuf;
+use pentest_platform::{CommandExec, CommandResult};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tracing::{info, warn};
 
@@ -71,6 +71,14 @@ pub async fn ensure_tool_installed(
         "Installing '{}' via pacman package '{}'...",
         binary_name, pacman_package
     );
+    pacman_install(platform, pacman_package).await?;
+
+    info!("Successfully installed '{}'", binary_name);
+    Ok(())
+}
+
+/// Install one package in the sandbox.
+async fn pacman_install(platform: &impl CommandExec, pacman_package: &str) -> Result<()> {
     // `-Sy` (refresh DB, then install) rather than a bare `-S`: a rootfs whose
     // sync databases are stale or were never synced makes `-S` fail with
     // "database file for 'core' does not exist ... target not found". `--needed`
@@ -94,9 +102,78 @@ pub async fn ensure_tool_installed(
             pacman_package, install.stderr
         )));
     }
-
-    info!("Successfully installed '{}'", binary_name);
     Ok(())
+}
+
+/// Libraries that a sandbox package is linked to but does not pull in, with
+/// the package that provides each.
+///
+/// pick#698: `wireshark-cli` 5.0.0-1 of Arch Linux ARM is linked to Lua 5.5 and
+/// lists `lua54` as its dependency, so `tshark` installs and then cannot start.
+/// Remove the entry once the package depends on `lua`.
+const MISSING_LIBRARY_PACKAGES: [(&str, &str); 1] = [("liblua.so.5.5", "lua")];
+
+/// The exit code of a program that the dynamic loader could not start.
+const LOADER_FAILED: i32 = 127;
+
+/// The package to install when `stderr` is the dynamic loader failing to find
+/// a library listed in [`MISSING_LIBRARY_PACKAGES`].
+fn package_for_missing_library(stderr: &str) -> Option<&'static str> {
+    let line = stderr
+        .lines()
+        .find(|line| line.contains("error while loading shared libraries"))?;
+    MISSING_LIBRARY_PACKAGES
+        .iter()
+        .find(|(library, _)| line.contains(library))
+        .map(|(_, package)| *package)
+}
+
+/// Run a tool that [`locate_tool`] or [`ensure_tool_installed`] found.
+///
+/// A tool that is installed can still fail to start, because its package
+/// leaves out a library it is linked to. In the sandbox this installs the
+/// package that provides the library and runs the tool once more. A check for
+/// the program on the `PATH` cannot see this, so the repair is done here, and
+/// it also fixes a sandbox that got the tool before this repair existed.
+///
+/// A tool that the loader could not start has done nothing, so the second run
+/// is the first real one. It gets the whole `timeout` again.
+pub async fn run_tool(
+    platform: &impl CommandExec,
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+    working_dir: Option<&Path>,
+) -> Result<CommandResult> {
+    let sandbox = pentest_platform::is_sandbox_enabled();
+    run_tool_or(platform, program, args, timeout, working_dir, sandbox).await
+}
+
+async fn run_tool_or(
+    platform: &impl CommandExec,
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+    working_dir: Option<&Path>,
+    sandbox: bool,
+) -> Result<CommandResult> {
+    let result = platform
+        .execute_command_in_dir(program, args, timeout, working_dir)
+        .await?;
+    if !sandbox || result.exit_code != LOADER_FAILED {
+        return Ok(result);
+    }
+    let Some(package) = package_for_missing_library(&result.stderr) else {
+        return Ok(result);
+    };
+    info!(
+        "'{}' cannot load a library, installing pacman package '{}'...",
+        program, package
+    );
+    pacman_install(platform, package).await?;
+    platform
+        .execute_command_in_dir(program, args, timeout, working_dir)
+        .await
 }
 
 /// Find the program to run for a tool, installing it in the sandbox if needed.
@@ -231,7 +308,7 @@ pub async fn install_tools_batch(platform: &impl CommandExec, packages: &[&str])
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pentest_platform::CommandResult;
+    use std::sync::Mutex;
 
     /// A host where `which` finds every tool, or none.
     struct Host {
@@ -304,6 +381,161 @@ mod tests {
         let all = ["missing", "folder", "first", "second"].map(path);
         assert_eq!(first_file(all.to_vec()), Some(path("first")));
         assert_eq!(first_file(vec![path("missing")]), None);
+    }
+
+    const LUA_MISSING: &str = "tshark: error while loading shared libraries: liblua.so.5.5: \
+                               cannot open shared object file: No such file or directory";
+
+    /// A sandbox where `tshark` fails with `LUA_MISSING` until `lua` is
+    /// installed. It keeps every command it was given.
+    struct Sandbox {
+        lua_installs: bool,
+        /// Whether `tshark` starts once `lua` is installed.
+        lua_is_enough: bool,
+        /// The exit code of `tshark` while it fails.
+        failure: i32,
+        commands: Mutex<Vec<String>>,
+    }
+
+    impl Sandbox {
+        fn new(lua_installs: bool) -> Self {
+            Self {
+                lua_installs,
+                lua_is_enough: true,
+                failure: LOADER_FAILED,
+                commands: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn commands(&self) -> Vec<String> {
+            self.commands.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl CommandExec for Sandbox {
+        async fn execute_command(
+            &self,
+            cmd: &str,
+            args: &[&str],
+            _timeout: Duration,
+        ) -> Result<CommandResult> {
+            let mut commands = self.commands.lock().unwrap();
+            let line = format!("{cmd} {}", args.join(" "));
+            let has_lua = commands.iter().any(|ran| ran.ends_with(" lua"));
+            let (stdout, stderr, exit_code) = match cmd {
+                "pacman" if self.lua_installs => ("", "", 0),
+                "pacman" => ("", "error: failed retrieving file", 1),
+                _ if has_lua && self.lua_is_enough => ("1 packet", "", 0),
+                _ => ("", LUA_MISSING, self.failure),
+            };
+            commands.push(line);
+            Ok(CommandResult::success(
+                stdout.into(),
+                stderr.into(),
+                exit_code,
+                0,
+            ))
+        }
+    }
+
+    const RUN: &str = "tshark -r capture.pcap";
+    const INSTALL_LUA: &str = "pacman -Sy --noconfirm --needed lua";
+
+    async fn run(sandbox: &Sandbox, enabled: bool) -> Result<CommandResult> {
+        let timeout = Duration::from_secs(60);
+        run_tool_or(
+            sandbox,
+            "tshark",
+            &["-r", "capture.pcap"],
+            timeout,
+            None,
+            enabled,
+        )
+        .await
+    }
+
+    /// pick#698
+    #[tokio::test]
+    async fn a_tool_that_cannot_load_a_known_library_is_repaired_and_run_again() {
+        let sandbox = Sandbox::new(true);
+        let result = run(&sandbox, true).await.unwrap();
+        assert_eq!((result.exit_code, result.stdout.as_str()), (0, "1 packet"));
+        assert_eq!(sandbox.commands(), [RUN, INSTALL_LUA, RUN]);
+
+        let again = run(&sandbox, true).await.unwrap();
+        assert_eq!(again.exit_code, 0);
+        assert_eq!(sandbox.commands(), [RUN, INSTALL_LUA, RUN, RUN]);
+    }
+
+    #[tokio::test]
+    async fn a_tool_that_still_fails_after_the_repair_is_not_run_a_third_time() {
+        let sandbox = Sandbox {
+            lua_is_enough: false,
+            ..Sandbox::new(true)
+        };
+        let result = run(&sandbox, true).await.unwrap();
+        assert_eq!(
+            (result.exit_code, result.stderr.as_str()),
+            (127, LUA_MISSING)
+        );
+        assert_eq!(sandbox.commands(), [RUN, INSTALL_LUA, RUN]);
+    }
+
+    /// Only the loader exits with 127 here. A tool that ran must not run twice
+    /// because its own output holds the text of a loader error.
+    #[tokio::test]
+    async fn a_tool_that_ran_is_never_run_again() {
+        for failure in [0, 1] {
+            let sandbox = Sandbox {
+                failure,
+                ..Sandbox::new(true)
+            };
+            let result = run(&sandbox, true).await.unwrap();
+            assert_eq!(
+                (result.exit_code, result.stderr.as_str()),
+                (failure, LUA_MISSING)
+            );
+            assert_eq!(sandbox.commands(), [RUN]);
+        }
+    }
+
+    #[tokio::test]
+    async fn nothing_is_installed_on_the_host() {
+        let sandbox = Sandbox::new(true);
+        let result = run(&sandbox, false).await.unwrap();
+        assert_eq!(
+            (result.exit_code, result.stderr.as_str()),
+            (127, LUA_MISSING)
+        );
+        assert_eq!(sandbox.commands(), [RUN]);
+    }
+
+    #[tokio::test]
+    async fn a_repair_that_fails_is_reported_as_the_failed_install() {
+        let sandbox = Sandbox::new(false);
+        let error = run(&sandbox, true).await.unwrap_err().to_string();
+        assert!(
+            error.contains("Failed to install lua: error: failed retrieving file"),
+            "{error}"
+        );
+        assert_eq!(sandbox.commands(), [RUN, INSTALL_LUA]);
+    }
+
+    #[test]
+    fn only_a_loader_error_for_a_known_library_names_a_package() {
+        assert_eq!(package_for_missing_library(LUA_MISSING), Some("lua"));
+        let with_noise = format!("Running as user \"root\"\n{LUA_MISSING}\n");
+        assert_eq!(package_for_missing_library(&with_noise), Some("lua"));
+        for other in [
+            "",
+            "tshark: The file \"liblua.so.5.5\" doesn't exist.",
+            "tshark: error while loading shared libraries: libpcap.so.1: cannot open shared \
+             object file",
+            "error while loading shared libraries\nliblua.so.5.5",
+        ] {
+            assert_eq!(package_for_missing_library(other), None, "{other}");
+        }
     }
 
     // Note: These tests require a functional sandbox environment
