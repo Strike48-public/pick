@@ -582,7 +582,9 @@ impl PtyShell {
         cmd.args(["--dev", "/dev"]);
         cmd.args(["--proc", "/proc"]);
 
-        // DNS resolution
+        // DNS resolution. bwrap cannot mount over a link with no target
+        // (pick#699), so make the mount point a regular file first.
+        super::sandbox::rootfs::replace_resolv_conf_link(&rootfs);
         cmd.args(["--ro-bind", "/etc/resolv.conf", "/etc/resolv.conf"]);
 
         // Run as root (uid 0) inside the sandbox
@@ -968,6 +970,22 @@ mod tests {
     // ------------------------------------------------------------------
     // bwrap command builder
     // ------------------------------------------------------------------
+
+    #[cfg(unix)]
+    #[test]
+    fn bwrap_cmd_replaces_a_resolv_conf_link_in_the_rootfs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = test_config(tmp.path());
+        let resolv = config.rootfs_dir().join("etc/resolv.conf");
+        std::os::unix::fs::symlink("/run/systemd/resolve/resolv.conf", &resolv).unwrap();
+
+        let _ = PtyShell::build_bwrap_cmd(&config, None);
+
+        assert!(std::fs::symlink_metadata(&resolv)
+            .unwrap()
+            .file_type()
+            .is_file());
+    }
 
     #[test]
     fn test_bwrap_cmd_without_workspace() {

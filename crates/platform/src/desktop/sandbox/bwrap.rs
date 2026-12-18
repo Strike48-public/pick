@@ -120,6 +120,8 @@ impl BwrapExecutor {
             ));
         }
 
+        super::rootfs::replace_resolv_conf_link(&rootfs);
+
         let start = Instant::now();
 
         // Check if we're running as real root (sudo) — skip user namespace, add
@@ -271,5 +273,35 @@ mod tests {
         // This test just checks the availability function runs
         let available = BwrapExecutor::is_available().await;
         println!("bwrap available: {}", available);
+    }
+
+    /// pick#699: the link has to be gone before bwrap is spawned. The fake
+    /// rootfs cannot run a command, so only the state on disk is checked.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn execute_replaces_a_resolv_conf_link_before_it_spawns_bwrap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = SandboxConfig {
+            data_dir: tmp.path().to_path_buf(),
+            workspace_dir: None,
+            preferred_backend: None,
+            network_access: false,
+            env_vars: vec![],
+        };
+        let rootfs = config.rootfs_dir();
+        std::fs::create_dir_all(rootfs.join("bin")).unwrap();
+        std::fs::create_dir_all(rootfs.join("etc")).unwrap();
+        std::fs::write(rootfs.join("bin/sh"), "").unwrap();
+        let resolv = rootfs.join("etc/resolv.conf");
+        std::os::unix::fs::symlink("/run/systemd/resolve/resolv.conf", &resolv).unwrap();
+
+        let _ = BwrapExecutor::new(config)
+            .execute("true", Duration::from_secs(5), None, &[])
+            .await;
+
+        assert!(std::fs::symlink_metadata(&resolv)
+            .unwrap()
+            .file_type()
+            .is_file());
     }
 }

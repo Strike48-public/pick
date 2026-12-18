@@ -14,6 +14,64 @@ use tokio::sync::Mutex;
 /// Global lock to prevent concurrent rootfs setup
 static SETUP_LOCK: tokio::sync::OnceCell<Mutex<()>> = tokio::sync::OnceCell::const_new();
 
+/// Replace a symlink at `<rootfs>/etc/resolv.conf` with an empty regular file.
+///
+/// bwrap mounts the host's resolv.conf on top of that path, and it cannot
+/// create the mount point through a link whose target is missing: every
+/// command then fails with "Can't create file at /etc/resolv.conf". The Arch
+/// Linux ARM rootfs ships the path as a link into `/run/systemd/resolve/`,
+/// which does not exist in the sandbox (pick#699). The file's own content is
+/// never read, because the host file is always mounted over it.
+///
+/// Call this before every bwrap spawn that mounts resolv.conf, not once at
+/// setup: a rootfs set up by an older build still has the link. Any link is
+/// replaced, with or without a target: the target of an absolute link cannot
+/// be checked from the host, where the same path may exist. The link itself
+/// is removed and the file is created without following a link, so the target
+/// is not written to. A failure is logged and left for bwrap to report.
+pub(crate) fn replace_resolv_conf_link(rootfs: &Path) {
+    let path = rootfs.join("etc").join("resolv.conf");
+    let is_link = std::fs::symlink_metadata(&path)
+        .map(|meta| meta.file_type().is_symlink())
+        .unwrap_or(false);
+    if !is_link {
+        return;
+    }
+    // `create_new` fails on a link instead of following it, so a link that
+    // comes back between the two steps is never written through.
+    let replaced = std::fs::remove_file(&path).and_then(|()| {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map(drop)
+    });
+    match replaced {
+        Ok(()) => tracing::info!(
+            "Replaced the resolv.conf link in the rootfs with a regular file ({})",
+            path.display()
+        ),
+        // Another sandbox command replaced the link at the same moment.
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::AlreadyExists
+            ) =>
+        {
+            tracing::debug!(
+                "The resolv.conf link at {} changed while it was replaced: {}",
+                path.display(),
+                e
+            )
+        }
+        Err(e) => tracing::warn!(
+            "Could not replace the resolv.conf link at {}: {}",
+            path.display(),
+            e
+        ),
+    }
+}
+
 /// Which host paths the proot guest sees. gpg's key generation hangs
 /// when /proc or /dev are bound (reproduced on the 2025.12.01 cut: init
 /// completes in seconds unbound, hangs forever bound), while pacman's
@@ -757,6 +815,7 @@ done
 
         // Fall back to simple bwrap (single-uid mapping, no unshare)
         tracing::info!("Using simple bwrap for rootfs command execution");
+        replace_resolv_conf_link(rootfs);
 
         let rootfs_str = rootfs.to_string_lossy().to_string();
         let wrapped_script = format!(
@@ -990,6 +1049,71 @@ pub(super) async fn usable_cache(path: &Path, pin: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    fn rootfs_with_etc() -> (tempfile::TempDir, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let rootfs = tmp.path().join("rootfs");
+        std::fs::create_dir_all(rootfs.join("etc")).unwrap();
+        (tmp, rootfs)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_resolv_conf_link_with_no_target_becomes_an_empty_file() {
+        let (_tmp, rootfs) = rootfs_with_etc();
+        let path = rootfs.join("etc/resolv.conf");
+        std::os::unix::fs::symlink("/run/systemd/resolve/resolv.conf", &path).unwrap();
+
+        replace_resolv_conf_link(&rootfs);
+
+        let meta = std::fs::symlink_metadata(&path).unwrap();
+        assert!(meta.file_type().is_file(), "still not a regular file");
+        assert_eq!(meta.len(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacing_a_resolv_conf_link_leaves_its_target_alone() {
+        let (tmp, rootfs) = rootfs_with_etc();
+        let target = tmp.path().join("target.conf");
+        std::fs::write(&target, "nameserver 192.0.2.1\n").unwrap();
+        let path = rootfs.join("etc/resolv.conf");
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+
+        replace_resolv_conf_link(&rootfs);
+
+        assert!(std::fs::symlink_metadata(&path)
+            .unwrap()
+            .file_type()
+            .is_file());
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "nameserver 192.0.2.1\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_regular_resolv_conf_is_kept_as_it_is() {
+        let (_tmp, rootfs) = rootfs_with_etc();
+        let path = rootfs.join("etc/resolv.conf");
+        std::fs::write(&path, "# kept\n").unwrap();
+
+        replace_resolv_conf_link(&rootfs);
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "# kept\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_resolv_conf_is_not_created() {
+        let (_tmp, rootfs) = rootfs_with_etc();
+
+        replace_resolv_conf_link(&rootfs);
+
+        assert!(std::fs::symlink_metadata(rootfs.join("etc/resolv.conf")).is_err());
+    }
 
     #[test]
     fn x86_64_bootstrap_archive_has_wrapper_dir_aarch64_is_flat() {
