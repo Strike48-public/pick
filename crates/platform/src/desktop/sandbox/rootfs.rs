@@ -24,9 +24,11 @@ static SETUP_LOCK: tokio::sync::OnceCell<Mutex<()>> = tokio::sync::OnceCell::con
 /// never read, because the host file is always mounted over it.
 ///
 /// Call this before every bwrap spawn that mounts resolv.conf, not once at
-/// setup: a rootfs set up by an older build still has the link. Only the link
-/// is removed, never its target. A failure is logged and left for bwrap to
-/// report.
+/// setup: a rootfs set up by an older build still has the link. Any link is
+/// replaced, with or without a target: the target of an absolute link cannot
+/// be checked from the host, where the same path may exist. The link itself
+/// is removed and the file is created without following a link, so the target
+/// is not written to. A failure is logged and left for bwrap to report.
 pub(crate) fn replace_resolv_conf_link(rootfs: &Path) {
     let path = rootfs.join("etc").join("resolv.conf");
     let is_link = std::fs::symlink_metadata(&path)
@@ -35,11 +37,33 @@ pub(crate) fn replace_resolv_conf_link(rootfs: &Path) {
     if !is_link {
         return;
     }
-    match std::fs::remove_file(&path).and_then(|()| std::fs::write(&path, b"")) {
+    // `create_new` fails on a link instead of following it, so a link that
+    // comes back between the two steps is never written through.
+    let replaced = std::fs::remove_file(&path).and_then(|()| {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map(drop)
+    });
+    match replaced {
         Ok(()) => tracing::info!(
             "Replaced the resolv.conf link in the rootfs with a regular file ({})",
             path.display()
         ),
+        // Another sandbox command replaced the link at the same moment.
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::AlreadyExists
+            ) =>
+        {
+            tracing::debug!(
+                "The resolv.conf link at {} changed while it was replaced: {}",
+                path.display(),
+                e
+            )
+        }
         Err(e) => tracing::warn!(
             "Could not replace the resolv.conf link at {}: {}",
             path.display(),
