@@ -15,7 +15,7 @@ use tokio::process::Command;
 /// under this tag on Strike48-public/pick. Bump this (and the SHA-256 values in
 /// [`PROOT_DOWNLOADS`]) when republishing under a new `proot-openat2-vN` tag.
 #[cfg(target_os = "linux")]
-const PROOT_RELEASE_TAG: &str = "proot-openat2-v1";
+const PROOT_RELEASE_TAG: &str = "proot-openat2-v2";
 
 /// Per-architecture proot download: (arch, url, expected SHA-256 hex).
 ///
@@ -36,17 +36,17 @@ struct ProotDownload {
 const PROOT_DOWNLOADS: &[ProotDownload] = &[
     ProotDownload {
         arch: "x86_64",
-        url: "https://github.com/Strike48-public/pick/releases/download/proot-openat2-v1/proot-x86_64",
-        // Published by build-proot.yml (run 29788507360); verified against the
+        url: "https://github.com/Strike48-public/pick/releases/download/proot-openat2-v2/proot-x86_64",
+        // Published by build-proot.yml (run 50358637286); verified against the
         // release's proot-x86_64.sha256 and the binary itself.
-        sha256: "2b5e31b7da36b7319eb82483d176cf5ffd6ffbd89480934deb1eb258aca521c4",
+        sha256: "4e3992829064ec1c7a462d7856040a645cdf2bd25eadf1f1820dac58d4e7d767",
     },
     ProotDownload {
         arch: "aarch64",
-        url: "https://github.com/Strike48-public/pick/releases/download/proot-openat2-v1/proot-aarch64",
-        // Published by build-proot.yml (run 29788507360); verified against the
+        url: "https://github.com/Strike48-public/pick/releases/download/proot-openat2-v2/proot-aarch64",
+        // Published by build-proot.yml (run 50358637286); verified against the
         // release's proot-aarch64.sha256 and the binary itself.
-        sha256: "fddb92926ed9384bedd67db532518d5284fa6bbd7cc2d530672801b871288473",
+        sha256: "6739fce4e7d90f5d3bf9e98cf49d2a797885039129d4d50af70676c3e087ed88",
     },
 ];
 
