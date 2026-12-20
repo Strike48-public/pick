@@ -313,6 +313,10 @@ impl ProotExecutor {
     /// that downloaded an older build keeps it after an upgrade moves the pin.
     /// A proot on `PATH` is the operator's own and is left alone. Failures are
     /// logged and the saved file stays in place.
+    ///
+    /// The check runs once per process. A second caller waits for the first
+    /// and does not retry, so a machine that cannot reach the release pays for
+    /// one failed download per start, not one per caller.
     pub async fn refresh_stale_proot(config: &SandboxConfig) {
         #[cfg(not(target_os = "linux"))]
         {
@@ -321,17 +325,25 @@ impl ProotExecutor {
 
         #[cfg(target_os = "linux")]
         {
-            if Self::system_proot_exists().await {
-                return;
-            }
-            let arch = std::env::consts::ARCH;
-            let Some(download) = PROOT_DOWNLOADS.iter().find(|d| d.arch == arch) else {
-                return;
-            };
-            refresh_stale_proot_with(&config.proot_binary_path(), download.sha256, arch, || {
-                fetch_proot_bytes(download)
-            })
-            .await;
+            static ATTEMPTED: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+            ATTEMPTED
+                .get_or_init(|| async {
+                    if Self::system_proot_exists().await {
+                        return;
+                    }
+                    let arch = std::env::consts::ARCH;
+                    let Some(download) = PROOT_DOWNLOADS.iter().find(|d| d.arch == arch) else {
+                        return;
+                    };
+                    refresh_stale_proot_with(
+                        &config.proot_binary_path(),
+                        download.sha256,
+                        arch,
+                        || fetch_proot_bytes(download),
+                    )
+                    .await;
+                })
+                .await;
         }
     }
 
@@ -596,6 +608,19 @@ mod tests {
 
         assert!(!replaced);
         assert!(!dest.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn saved_proot_is_not_stale_when_the_architecture_has_no_pin() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("proot");
+        std::fs::write(&dest, b"an older build").unwrap();
+
+        let replaced = refresh_stale_proot_with(&dest, "", "x86_64", fetch_must_not_run).await;
+
+        assert!(!replaced);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"an older build");
     }
 
     #[cfg(target_os = "linux")]
