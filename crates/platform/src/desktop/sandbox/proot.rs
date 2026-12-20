@@ -71,6 +71,155 @@ fn verify_sha256(bytes: &[u8], expected: &str, arch: &str) -> SandboxResult<()> 
     Ok(())
 }
 
+/// Fetch the pinned proot build for `download`. Network only: nothing is
+/// written here, and the caller verifies the bytes before installing them.
+#[cfg(target_os = "linux")]
+async fn fetch_proot_bytes(download: &ProotDownload) -> SandboxResult<Vec<u8>> {
+    tracing::info!(
+        "Downloading openat2-capable proot ({}) from {} [{}]",
+        download.arch,
+        download.url,
+        PROOT_RELEASE_TAG
+    );
+
+    // Download using reqwest with explicit timeouts. A bare
+    // `reqwest::get` has no timeout, so a stalled connect or read hangs
+    // the caller forever (fail-hang) — it manifested as a 6-hour CI
+    // hang once the pins were filled and this path actually ran. Bound
+    // both the connect and the whole request so a stall fails closed
+    // (SandboxError::Download) instead of blocking indefinitely (#294).
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(120))
+        .build()
+        .map_err(|e| SandboxError::Download(e.to_string()))?;
+    let response = client
+        .get(download.url)
+        .send()
+        .await
+        .map_err(|e| SandboxError::Download(e.to_string()))?;
+
+    if !response.status().is_success() {
+        return Err(SandboxError::Download(format!(
+            "HTTP error: {}",
+            response.status()
+        )));
+    }
+
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|e| SandboxError::Download(e.to_string()))?;
+    Ok(bytes.to_vec())
+}
+
+/// Verify `bytes` against the pin, then install them at `dest`.
+///
+/// The bytes go to a sibling temp file that is renamed over `dest`. A proot
+/// already running from `dest` keeps its old inode, where a write in place can
+/// fail with ETXTBSY, and a reader never sees a half-written binary.
+#[cfg(target_os = "linux")]
+async fn install_proot_bytes(
+    dest: &Path,
+    bytes: &[u8],
+    expected: &str,
+    arch: &str,
+) -> SandboxResult<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    // Verify the SHA-256 BEFORE writing/executing. Fails closed on an
+    // unpinned or mismatched checksum — never run an unverified binary.
+    verify_sha256(bytes, expected, arch)?;
+
+    if let Some(parent) = dest.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+
+    // Unique per call, so two installs at once cannot share a temp file.
+    let tmp = dest.with_file_name(format!(
+        ".proot.{}.{}.tmp",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+
+    let written: SandboxResult<()> = async {
+        tokio::fs::write(&tmp, bytes).await?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = tokio::fs::metadata(&tmp).await?.permissions();
+            perms.set_mode(0o755);
+            tokio::fs::set_permissions(&tmp, perms).await?;
+        }
+        tokio::fs::rename(&tmp, dest).await?;
+        Ok(())
+    }
+    .await;
+
+    if written.is_err() {
+        let _ = tokio::fs::remove_file(&tmp).await;
+    }
+    written
+}
+
+/// True when a proot is saved at `path` and it is not the pinned build.
+///
+/// A missing or unreadable file is not stale: there is nothing to replace, and
+/// `get_proot_path` decides what happens next. An empty pin cannot be compared.
+#[cfg(target_os = "linux")]
+async fn saved_proot_is_stale(path: &Path, expected: &str) -> bool {
+    if expected.is_empty() {
+        return false;
+    }
+    match tokio::fs::read(path).await {
+        Ok(bytes) => {
+            use sha2::{Digest, Sha256};
+            let actual = format!("{:x}", Sha256::digest(&bytes));
+            !actual.eq_ignore_ascii_case(expected)
+        }
+        Err(_) => false,
+    }
+}
+
+/// Replace the proot saved at `dest` when it is not the pinned build, using
+/// `fetch` to get the pinned bytes. Returns true when the file was replaced.
+///
+/// A failed fetch or install keeps the saved file: an older proot still runs,
+/// and a machine that is offline must not lose its sandbox over a refresh.
+#[cfg(target_os = "linux")]
+async fn refresh_stale_proot_with<F, Fut>(dest: &Path, expected: &str, arch: &str, fetch: F) -> bool
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = SandboxResult<Vec<u8>>>,
+{
+    if !saved_proot_is_stale(dest, expected).await {
+        return false;
+    }
+    tracing::info!(
+        "Saved proot at {} is not the pinned build [{}]; replacing it",
+        dest.display(),
+        PROOT_RELEASE_TAG
+    );
+    let installed = match fetch().await {
+        Ok(bytes) => install_proot_bytes(dest, &bytes, expected, arch).await,
+        Err(e) => Err(e),
+    };
+    match installed {
+        Ok(()) => {
+            tracing::info!("Replaced the saved proot at {}", dest.display());
+            true
+        }
+        Err(e) => {
+            tracing::warn!(
+                "Could not replace the saved proot at {}, keeping it: {e}",
+                dest.display()
+            );
+            false
+        }
+    }
+}
+
 /// Proot executor for universal sandbox support
 pub struct ProotExecutor {
     config: SandboxConfig,
@@ -149,62 +298,8 @@ impl ProotExecutor {
 
             let dest = config.proot_binary_path();
 
-            // Create parent directory
-            if let Some(parent) = dest.parent() {
-                tokio::fs::create_dir_all(parent).await?;
-            }
-
-            tracing::info!(
-                "Downloading openat2-capable proot ({}) from {} [{}]",
-                arch,
-                download.url,
-                PROOT_RELEASE_TAG
-            );
-
-            // Download using reqwest with explicit timeouts. A bare
-            // `reqwest::get` has no timeout, so a stalled connect or read hangs
-            // the caller forever (fail-hang) — it manifested as a 6-hour CI
-            // hang once the pins were filled and this path actually ran. Bound
-            // both the connect and the whole request so a stall fails closed
-            // (SandboxError::Download) instead of blocking indefinitely (#294).
-            let client = reqwest::Client::builder()
-                .connect_timeout(Duration::from_secs(15))
-                .timeout(Duration::from_secs(120))
-                .build()
-                .map_err(|e| SandboxError::Download(e.to_string()))?;
-            let response = client
-                .get(download.url)
-                .send()
-                .await
-                .map_err(|e| SandboxError::Download(e.to_string()))?;
-
-            if !response.status().is_success() {
-                return Err(SandboxError::Download(format!(
-                    "HTTP error: {}",
-                    response.status()
-                )));
-            }
-
-            let bytes = response
-                .bytes()
-                .await
-                .map_err(|e| SandboxError::Download(e.to_string()))?;
-
-            // Verify the SHA-256 BEFORE writing/executing. Fails closed on an
-            // unpinned or mismatched checksum — never run an unverified binary.
-            verify_sha256(&bytes, download.sha256, arch)?;
-
-            // Write to file
-            tokio::fs::write(&dest, &bytes).await?;
-
-            // Make executable
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let mut perms = tokio::fs::metadata(&dest).await?.permissions();
-                perms.set_mode(0o755);
-                tokio::fs::set_permissions(&dest, perms).await?;
-            }
+            let bytes = fetch_proot_bytes(download).await?;
+            install_proot_bytes(&dest, &bytes, download.sha256, arch).await?;
 
             tracing::info!("Downloaded + verified proot to {}", dest.display());
 
@@ -212,8 +307,37 @@ impl ProotExecutor {
         }
     }
 
+    /// Replace a downloaded proot that is not the pinned build.
+    ///
+    /// `get_proot_path` reuses whatever is saved, so without this a machine
+    /// that downloaded an older build keeps it after an upgrade moves the pin.
+    /// A proot on `PATH` is the operator's own and is left alone. Failures are
+    /// logged and the saved file stays in place.
+    pub async fn refresh_stale_proot(config: &SandboxConfig) {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = config;
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            if Self::system_proot_exists().await {
+                return;
+            }
+            let arch = std::env::consts::ARCH;
+            let Some(download) = PROOT_DOWNLOADS.iter().find(|d| d.arch == arch) else {
+                return;
+            };
+            refresh_stale_proot_with(&config.proot_binary_path(), download.sha256, arch, || {
+                fetch_proot_bytes(download)
+            })
+            .await;
+        }
+    }
+
     /// Ensure proot is available, downloading if necessary
     pub async fn ensure_proot(config: &SandboxConfig) -> SandboxResult<PathBuf> {
+        Self::refresh_stale_proot(config).await;
         match Self::get_proot_path(config).await {
             Ok(path) => Ok(path),
             Err(_) => Self::download_proot(config).await,
@@ -410,5 +534,144 @@ mod tests {
                 "expected a mismatch error (pin is well-formed but data differs)"
             );
         }
+    }
+
+    /// A fetch that must not run: the test fails if the refresh downloads.
+    #[cfg(target_os = "linux")]
+    async fn fetch_must_not_run() -> SandboxResult<Vec<u8>> {
+        panic!("the refresh fetched although nothing was stale");
+    }
+
+    #[cfg(target_os = "linux")]
+    fn leftover_temp_files(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn saved_proot_with_another_checksum_is_replaced_by_the_pinned_build() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("proot");
+        std::fs::write(&dest, b"an older build").unwrap();
+
+        let replaced = refresh_stale_proot_with(&dest, HELLO_SHA256, "x86_64", || async {
+            Ok(b"hello".to_vec())
+        })
+        .await;
+
+        assert!(replaced);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"hello");
+        let mode = std::fs::metadata(&dest).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o755, "the replacement must be executable");
+        assert!(leftover_temp_files(dir.path()).is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn saved_proot_with_the_pinned_checksum_is_reused_without_a_download() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("proot");
+        std::fs::write(&dest, b"hello").unwrap();
+
+        let replaced =
+            refresh_stale_proot_with(&dest, HELLO_SHA256, "x86_64", fetch_must_not_run).await;
+
+        assert!(!replaced);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"hello");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn missing_proot_is_not_downloaded_by_the_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("proot");
+
+        let replaced =
+            refresh_stale_proot_with(&dest, HELLO_SHA256, "x86_64", fetch_must_not_run).await;
+
+        assert!(!replaced);
+        assert!(!dest.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn failed_download_keeps_the_saved_proot() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("proot");
+        std::fs::write(&dest, b"an older build").unwrap();
+
+        let replaced = refresh_stale_proot_with(&dest, HELLO_SHA256, "x86_64", || async {
+            Err(SandboxError::Download("offline".to_string()))
+        })
+        .await;
+
+        assert!(!replaced);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"an older build");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn download_that_fails_the_checksum_keeps_the_saved_proot() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("proot");
+        std::fs::write(&dest, b"an older build").unwrap();
+
+        let replaced = refresh_stale_proot_with(&dest, HELLO_SHA256, "x86_64", || async {
+            Ok(b"not the pinned build".to_vec())
+        })
+        .await;
+
+        assert!(!replaced);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"an older build");
+        assert!(leftover_temp_files(dir.path()).is_empty());
+    }
+
+    /// Needs the network: downloads the real pinned build for this machine.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "downloads the pinned proot release"]
+    async fn stale_proot_is_replaced_by_the_real_pinned_download() {
+        let arch = std::env::consts::ARCH;
+        let download = PROOT_DOWNLOADS
+            .iter()
+            .find(|d| d.arch == arch)
+            .expect("a pinned proot for this architecture");
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("proot");
+        std::fs::write(&dest, b"an older build").unwrap();
+
+        let replaced =
+            refresh_stale_proot_with(&dest, download.sha256, arch, || fetch_proot_bytes(download))
+                .await;
+
+        assert!(replaced);
+        assert!(!saved_proot_is_stale(&dest, download.sha256).await);
+        let version = std::process::Command::new(&dest)
+            .arg("--version")
+            .output()
+            .expect("the replaced proot runs");
+        assert!(version.status.success());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn install_creates_the_parent_folder_and_an_executable_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("bin").join("proot");
+
+        install_proot_bytes(&dest, b"hello", HELLO_SHA256, "x86_64")
+            .await
+            .unwrap();
+
+        assert_eq!(std::fs::read(&dest).unwrap(), b"hello");
+        let mode = std::fs::metadata(&dest).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o755);
+        assert!(leftover_temp_files(dest.parent().unwrap()).is_empty());
     }
 }
