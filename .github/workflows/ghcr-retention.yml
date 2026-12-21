@@ -1,0 +1,104 @@
+# GHCR retention for ghcr.io/strike48-public/pick (pick#445).
+#
+# scripts/ghcr-prune.sh lists the package's versions through the GitHub
+# Packages REST API and deletes the ephemeral ones (old PR builds and old
+# untagged manifests) by version id. It never deletes a version carrying a
+# release tag, the X.Y float, `latest` or `main`, any other non-ephemeral tag,
+# or a per-arch child of an index that is kept. See the script header for the
+# exact selection.
+#
+# When it deletes:
+#   - schedule: weekly, and only when the repository variable
+#     GHCR_PRUNE_ENABLED is "true" (the one-click off switch). Otherwise the
+#     scheduled run is a dry run.
+#   - workflow_dispatch on main with `delete: true`.
+# Everything else is a dry run with read-only package access: a dispatch
+# without `delete`, and every pull request that touches the prune script or
+# this workflow (so a change to the selection shows what it would delete on
+# the real package before it merges).
+#
+# Not in docker-multiarch.yml: that workflow's stable-tag trigger never fires
+# for releases cut by dispatch (the tag is made with GITHUB_TOKEN), so a prune
+# job there would never run.
+name: GHCR retention
+
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+    inputs:
+      delete:
+        description: "Delete the selected versions (unchecked = dry run)"
+        type: boolean
+        default: false
+      keep_days:
+        description: "Keep everything updated in the last N days"
+        type: number
+        default: 14
+  pull_request:
+    paths:
+      - scripts/ghcr-prune.sh
+      - scripts/ghcr-prune.test.sh
+      - .github/workflows/ghcr-retention.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ghcr-retention
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: Prune script tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: shellcheck
+        run: shellcheck scripts/ghcr-prune.sh scripts/ghcr-prune.test.sh
+      - name: Hermetic selection tests
+        run: scripts/ghcr-prune.test.sh
+
+  dry-run:
+    name: Dry run (lists, never deletes)
+    needs: [test]
+    if: >-
+      github.event_name == 'pull_request'
+      || (github.event_name == 'schedule' && vars.GHCR_PRUNE_ENABLED != 'true')
+      || (github.event_name == 'workflow_dispatch' && !inputs.delete)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          # The selection keeps bare short-sha tags that are first-parent
+          # commits of main, so it needs main's history.
+          fetch-depth: 0
+      - name: List what would be deleted
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          KEEP_DAYS: ${{ inputs.keep_days || 14 }}
+        run: scripts/ghcr-prune.sh --dry-run --keep-days "$KEEP_DAYS" --main-ref origin/main
+
+  prune:
+    name: Prune
+    needs: [test]
+    if: >-
+      github.ref == 'refs/heads/main'
+      && ((github.event_name == 'schedule' && vars.GHCR_PRUNE_ENABLED == 'true')
+      || (github.event_name == 'workflow_dispatch' && inputs.delete))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Delete the selected versions
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          KEEP_DAYS: ${{ inputs.keep_days || 14 }}
+        run: scripts/ghcr-prune.sh --delete --keep-days "$KEEP_DAYS" --main-ref origin/main
