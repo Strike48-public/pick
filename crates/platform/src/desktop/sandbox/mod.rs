@@ -266,6 +266,11 @@ impl SandboxManager {
             config.preferred_backend
         );
 
+        // A proot saved by an older Pick may not be the pinned build. Replace it
+        // before any backend is chosen: the proot paths below reuse the saved
+        // file as it is.
+        proot::ProotExecutor::refresh_stale_proot(config).await;
+
         if let Some(preferred) = config.preferred_backend {
             tracing::debug!("[detect_backend] Checking preferred backend: {}", preferred);
             match preferred {
