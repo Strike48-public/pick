@@ -107,7 +107,7 @@ check "the chart file is on gh-pages" is_published pick-ours.tgz
 check "the new chart is in the index" indexed pick-ours
 check "the old chart stays in the index" indexed pick-old
 check "publishing the same chart again succeeds" pages
-check "publishing the same chart again adds no commit" commits_are 2
+check "an unchanged index adds no commit" commits_are 2
 
 setup_pages
 export RACE_HOOK="$work/rival.sh"

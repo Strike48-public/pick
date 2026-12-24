@@ -12,7 +12,7 @@ permissions:
   packages: write
   pages: write
 
-# Runs on one ref queue, so an older main push cannot publish over a newer one.
+# Runs on one ref do not overlap, so two main pushes do not race each other.
 # Tags get their own group: a group keeps only its newest waiting run, and a main
 # push must not drop a release. scripts/publish-helm-chart.sh handles the overlap.
 concurrency:
