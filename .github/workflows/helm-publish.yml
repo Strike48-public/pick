@@ -1,6 +1,6 @@
 name: Helm Publish
 
-# Only a release tag publishes. Chart.yaml on main holds a placeholder version
+# Only a pushed v* tag publishes. Chart.yaml on main holds a placeholder version
 # with no matching image, so publishing it would offer users a chart that cannot
 # start. Pull requests only lint.
 on:
