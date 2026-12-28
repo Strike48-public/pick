@@ -383,6 +383,7 @@ jobs:
       - uses: actions/checkout@v5
       - uses: azure/setup-helm@v4
       - run: helm lint chart/pick-connector
+      - run: scripts/publish-helm-chart.test.sh
 
   android:
     name: Android Build
