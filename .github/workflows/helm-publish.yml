@@ -1,8 +1,10 @@
 name: Helm Publish
 
+# Only a release tag publishes. Chart.yaml on main holds a placeholder version
+# with no matching image, so publishing it would offer users a chart that cannot
+# start. Pull requests only lint.
 on:
   push:
-    branches: [main]
     tags: ['v*']
   pull_request:
     branches: [main]
@@ -12,9 +14,8 @@ permissions:
   packages: write
   pages: write
 
-# Runs on one ref do not overlap, so two main pushes do not race each other.
-# Tags get their own group: a group keeps only its newest waiting run, and a main
-# push must not drop a release. scripts/publish-helm-chart.sh handles the overlap.
+# Each tag gets its own group: a group keeps only its newest waiting run, and one
+# release must not drop another. scripts/publish-helm-chart.sh handles the overlap.
 concurrency:
   group: helm-publish-${{ github.ref }}
   cancel-in-progress: false
