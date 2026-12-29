@@ -2,36 +2,6 @@ apiVersion: v1
 entries:
   pick-connector:
   - apiVersion: v2
-    appVersion: 9.9.9
-    created: "2026-12-28T21:02:05.950699096Z"
-    description: Pick Connector — headless pentest agent for Kubernetes
-    digest: 916d5c41445ae08b641043e4420f09686dbea8e5f7d6e1ce39cf3a571ae8777a
-    name: pick-connector
-    type: application
-    urls:
-    - https://strike48-public.github.io/pick/pick-connector-9.9.9.tgz
-    version: 9.9.9
-  - apiVersion: v2
-    appVersion: 0.9.9
-    created: "2026-12-28T21:02:05.950444368Z"
-    description: Pick Connector — headless pentest agent for Kubernetes
-    digest: cd3df4fced0403358d1bad616bb798d9517943fb2bd2576075a875a0f3406a94
-    name: pick-connector
-    type: application
-    urls:
-    - https://strike48-public.github.io/pick/pick-connector-0.9.9.tgz
-    version: 0.9.9
-  - apiVersion: v2
-    appVersion: 0.2.0
-    created: "2026-12-28T21:02:05.950162168Z"
-    description: Pick Connector — headless pentest agent for Kubernetes
-    digest: cd4fd4f2cba4f07c84ecf9eb9be2c77095522cb52fd63735851448f5e0558dbc
-    name: pick-connector
-    type: application
-    urls:
-    - https://strike48-public.github.io/pick/pick-connector-0.2.0.tgz
-    version: 0.2.0
-  - apiVersion: v2
     appVersion: 0.1.15-rc.3
     created: "2026-12-28T21:02:05.947321332Z"
     description: Pick Connector — headless pentest agent for Kubernetes
