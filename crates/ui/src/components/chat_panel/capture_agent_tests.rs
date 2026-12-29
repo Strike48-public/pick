@@ -84,6 +84,9 @@ struct FakeClient {
     send_fails: bool,
     /// Holds back the answer to a message that the server already has.
     answer: Option<tokio::sync::Semaphore>,
+    /// Holds back the first request, which then fails.
+    late_failure: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+    known: Vec<AgentInfo>,
     created: Mutex<Vec<CreateAgentInput>>,
     updated: Mutex<Vec<UpdateAgentInput>>,
     conversations: Mutex<Vec<String>>,
@@ -104,6 +107,11 @@ fn agent(id: &str) -> AgentInfo {
 impl ChatClient for FakeClient {
     async fn find_own_agent(&self, name: &str) -> Result<Option<AgentInfo>> {
         assert_eq!(name, "pick-capture");
+        let late_failure = self.late_failure.lock().unwrap().take();
+        if let Some(late) = late_failure {
+            let _ = late.acquire().await;
+            return Err(Error::Matrix("late refusal".to_string()));
+        }
         Ok(self.existing.clone())
     }
     async fn create_agent(&self, input: CreateAgentInput) -> Result<AgentInfo> {
@@ -119,7 +127,7 @@ impl ChatClient for FakeClient {
         Ok(agent(&id))
     }
     async fn list_agents(&self) -> Result<Vec<AgentInfo>> {
-        unimplemented!()
+        Ok(self.known.clone())
     }
     async fn find_agent_by_name(&self, _: &str) -> Result<Option<AgentInfo>> {
         unimplemented!()
@@ -146,8 +154,8 @@ impl ChatClient for FakeClient {
     async fn poll_for_response(&self, _: &str, _: u64, _: u32) -> Result<ConversationState> {
         unimplemented!()
     }
-    async fn list_conversations(&self, _: Option<&str>) -> Result<Vec<ConversationInfo>> {
-        unimplemented!()
+    async fn list_conversations(&self, agent: Option<&str>) -> Result<Vec<ConversationInfo>> {
+        Ok(vec![chat_of(agent.unwrap_or("every agent"))])
     }
     async fn delete_conversation(&self, _: &str) -> Result<()> {
         unimplemented!()
@@ -195,10 +203,7 @@ async fn an_agent_that_cannot_be_reset_is_not_used() {
 fn capture(dir: &tempfile::TempDir) -> CaptureRequest {
     let path = dir.path().join("office.pcap");
     std::fs::write(&path, "packets").unwrap();
-    CaptureRequest {
-        file: "captures/imported/office.pcap".to_string(),
-        path,
-    }
+    CaptureRequest::new("captures/imported/office.pcap".to_string(), path)
 }
 
 async fn start(
@@ -277,15 +282,17 @@ async fn a_capture_chat_that_cannot_start_says_why_and_sends_nothing() {
     assert!(client.sent.lock().unwrap().is_empty());
 }
 
-// ---- the task that starts the chat ----
-
-type Signals = (Signal<CaptureStage>, Signal<bool>);
+// ---- the panel and the task that starts the chat ----
 
 #[derive(Props, Clone)]
 struct StartHarnessProps {
     client: Arc<FakeClient>,
     capture: CaptureRequest,
-    signals: std::rc::Rc<std::cell::Cell<Option<Signals>>>,
+    limit: Duration,
+    /// The agent the panel has loaded. It can run commands.
+    loaded: Option<AgentInfo>,
+    stage: std::rc::Rc<std::cell::Cell<Option<(Signal<CaptureStage>, Signal<bool>)>>>,
+    panel: std::rc::Rc<std::cell::Cell<Option<PanelSignals>>>,
 }
 
 impl PartialEq for StartHarnessProps {
@@ -294,95 +301,238 @@ impl PartialEq for StartHarnessProps {
     }
 }
 
-/// The app, which keeps the stage, and the chat page, which can be left.
+/// The app, which keeps the stage and the queued prompt, and the chat page,
+/// which can be left.
 #[allow(non_snake_case)]
 fn App(props: StartHarnessProps) -> Element {
     let stage = use_signal(|| CaptureStage::Agreed(props.capture.clone()));
     let on_chat_page = use_signal(|| true);
-    props.signals.set(Some((stage, on_chat_page)));
+    let mailbox = use_signal(|| None);
+    props.stage.set(Some((stage, on_chat_page)));
     rsx! {
         if on_chat_page() {
-            ChatPage { stage, start: props.clone() }
+            ChatPage { stage, mailbox, start: props.clone() }
         }
     }
 }
 
 #[component]
-fn ChatPage(stage: Signal<CaptureStage>, start: StartHarnessProps) -> Element {
-    use_effect(move || {
-        if let CaptureStage::Agreed(capture) = stage() {
-            let client = start.client.clone();
-            begin_capture_chat(client, "acme".into(), "pick".into(), capture, stage);
-        }
-    });
+fn ChatPage(
+    stage: Signal<CaptureStage>,
+    mailbox: Signal<Option<String>>,
+    start: StartHarnessProps,
+) -> Element {
+    let panel = PanelSignals {
+        selected_agent: use_signal(|| start.loaded.clone()),
+        agents: use_signal(Vec::new),
+        conversation_id: use_signal(|| Some("earlier".to_string())),
+        agent_conversations: use_signal(HashMap::new),
+        is_sending: use_signal(|| false),
+        capture_starting: use_signal(|| false),
+        send_mailbox: Some(mailbox),
+    };
+    start.panel.set(Some(panel));
+    let begin = move |capture| {
+        let client = start.client.clone();
+        begin_capture_chat(
+            client,
+            "acme".into(),
+            "pick".into(),
+            capture,
+            stage,
+            start.limit,
+        );
+    };
+    use_capture_chat(stage, panel, begin, |_| {});
     rsx! {}
 }
 
 struct Start {
     dom: VirtualDom,
-    stage: Signal<CaptureStage>,
-    on_chat_page: Signal<bool>,
+    props: StartHarnessProps,
 }
 
 impl Start {
     fn new(client: &Arc<FakeClient>, capture: &CaptureRequest) -> Self {
-        let signals = std::rc::Rc::default();
+        Self::with(client, capture, Some(agent("default")), START_LIMIT)
+    }
+
+    fn with(
+        client: &Arc<FakeClient>,
+        capture: &CaptureRequest,
+        loaded: Option<AgentInfo>,
+        limit: Duration,
+    ) -> Self {
         let props = StartHarnessProps {
             client: client.clone(),
             capture: capture.clone(),
-            signals: std::rc::Rc::clone(&signals),
+            limit,
+            loaded,
+            stage: Default::default(),
+            panel: Default::default(),
         };
-        let mut dom = VirtualDom::new_with_props(App, props);
+        let mut dom = VirtualDom::new_with_props(App, props.clone());
         dom.rebuild_in_place();
-        let (stage, on_chat_page) = signals.get().unwrap();
-        Self {
-            dom,
-            stage,
-            on_chat_page,
-        }
+        Self { dom, props }
     }
 
     async fn run(&mut self) -> CaptureStage {
-        let wait = std::time::Duration::from_millis(50);
-        let _ = tokio::time::timeout(wait, async {
+        self.run_for(Duration::from_millis(50)).await
+    }
+
+    async fn run_for(&mut self, time: Duration) -> CaptureStage {
+        let _ = tokio::time::timeout(time, async {
             loop {
                 self.dom.wait_for_work().await;
                 self.dom.render_immediate_to_vec();
             }
         })
         .await;
-        self.dom.in_runtime(|| self.stage.peek().clone())
+        let (stage, _) = self.props.stage.get().unwrap();
+        self.dom.in_runtime(|| stage.peek().clone())
+    }
+
+    /// Change signals the way the rest of the app does, then let it react.
+    async fn change(&mut self, change: impl FnOnce(Signal<CaptureStage>, PanelSignals)) {
+        let (stage, _) = self.props.stage.get().unwrap();
+        let panel = self.props.panel.get().unwrap();
+        self.dom.in_runtime(|| change(stage, panel));
+        self.run().await;
     }
 
     async fn show_chat_page(&mut self, shown: bool) -> CaptureStage {
-        let mut on_chat_page = self.on_chat_page;
+        let (_, mut on_chat_page) = self.props.stage.get().unwrap();
         self.dom.in_runtime(|| on_chat_page.set(shown));
         self.run().await
     }
+
+    /// The selected agent and conversation: where the next message goes.
+    fn selected(&self) -> (Option<String>, Option<String>) {
+        let panel = self.props.panel.get().unwrap();
+        self.dom.in_runtime(|| {
+            let agent = panel.selected_agent.peek().as_ref().map(|a| a.id.clone());
+            (agent, panel.conversation_id.peek().clone())
+        })
+    }
+
+    fn is_sending(&self) -> bool {
+        let panel = self.props.panel.get().unwrap();
+        self.dom.in_runtime(|| *panel.is_sending.peek())
+    }
+}
+
+fn at(agent: &str, conversation: &str) -> (Option<String>, Option<String>) {
+    (Some(agent.to_string()), Some(conversation.to_string()))
+}
+
+/// The server has the first message, but its answer waits for a permit.
+fn slow_client() -> Arc<FakeClient> {
+    Arc::new(FakeClient {
+        answer: Some(tokio::sync::Semaphore::new(0)),
+        ..Default::default()
+    })
+}
+
+fn let_answer_arrive(client: &FakeClient) {
+    client.answer.as_ref().unwrap().add_permits(1);
+}
+
+#[tokio::test]
+async fn a_started_chat_is_shown_with_the_capture_agent() {
+    let dir = tempfile::tempdir().unwrap();
+    let capture = capture(&dir);
+    let client = slow_client();
+    let mut start = Start::new(&client, &capture);
+    assert_eq!(start.run().await, CaptureStage::Sending(capture.clone()));
+    assert_eq!(start.selected(), at("default", "earlier"));
+    assert!(start.is_sending(), "the chat input has to be blocked");
+
+    let_answer_arrive(&client);
+    assert_eq!(start.run().await, CaptureStage::Idle);
+    // A follow-up goes to the agent that can only call tshark.
+    assert_eq!(start.selected(), at("new", "conversation"));
+    assert!(!start.is_sending());
+    let panel = start.props.panel.get().unwrap();
+    start.dom.in_runtime(|| {
+        let chats = panel.agent_conversations.peek();
+        assert_eq!(chats["default"], "earlier");
+        assert_eq!(chats["new"], "conversation");
+        assert_eq!(panel.agents.peek()[0].id, "new");
+    });
+}
+
+#[tokio::test]
+async fn a_capture_waits_until_the_panel_has_loaded_its_agent() {
+    let dir = tempfile::tempdir().unwrap();
+    let capture = capture(&dir);
+    let client = Arc::new(FakeClient::default());
+    let mut start = Start::with(&client, &capture, None, START_LIMIT);
+    assert_eq!(start.run().await, CaptureStage::Agreed(capture));
+    assert!(client.sent.lock().unwrap().is_empty());
+
+    start
+        .change(|_, mut panel| panel.selected_agent.set(Some(agent("default"))))
+        .await;
+    assert_eq!(client.sent.lock().unwrap().len(), 1);
+    assert_eq!(start.selected(), at("new", "conversation"));
+}
+
+#[tokio::test]
+async fn a_prompt_queued_during_the_start_does_not_go_to_the_capture_agent() {
+    let dir = tempfile::tempdir().unwrap();
+    let capture = capture(&dir);
+    let client = slow_client();
+    let mut start = Start::new(&client, &capture);
+    start.run().await;
+    start
+        .change(|_, panel| {
+            let mut mailbox = panel.send_mailbox.unwrap();
+            mailbox.set(Some("Scan my network".to_string()));
+        })
+        .await;
+    let_answer_arrive(&client);
+    start.run().await;
+    // Free to send, and still with the agent the prompt was meant for.
+    assert!(!start.is_sending());
+    assert_eq!(start.selected(), at("default", "earlier"));
+
+    // The panel takes the prompt and sends it.
+    start
+        .change(|_, mut panel| {
+            panel.send_mailbox.unwrap().set(None);
+            panel.is_sending.set(true);
+        })
+        .await;
+    assert_eq!(start.selected(), at("default", "earlier"));
+    start
+        .change(|_, mut panel| panel.is_sending.set(false))
+        .await;
+    assert_eq!(start.selected(), at("new", "conversation"));
 }
 
 #[tokio::test]
 async fn leaving_the_page_while_the_message_is_sent_neither_loses_nor_repeats_it() {
     let dir = tempfile::tempdir().unwrap();
     let capture = capture(&dir);
-    let client = Arc::new(FakeClient {
-        answer: Some(tokio::sync::Semaphore::new(0)),
-        ..Default::default()
-    });
+    let client = slow_client();
     let mut start = Start::new(&client, &capture);
     let sending = CaptureStage::Sending(capture.clone());
     assert_eq!(start.run().await, sending);
     assert_eq!(start.show_chat_page(false).await, sending);
     assert_eq!(start.show_chat_page(true).await, sending);
+    assert!(start.is_sending(), "the chat input has to be blocked again");
     start.show_chat_page(false).await;
 
-    client.answer.as_ref().unwrap().add_permits(1);
+    let_answer_arrive(&client);
     let CaptureStage::Started(chat) = start.run().await else {
         panic!("the chat did not start");
     };
     assert_eq!(chat.conversation_id, "conversation");
     assert_eq!(client.sent.lock().unwrap().len(), 1);
     assert!(capture.path.exists());
+
+    assert_eq!(start.show_chat_page(true).await, CaptureStage::Idle);
+    assert_eq!(start.selected(), at("new", "conversation"));
 }
 
 #[tokio::test]
@@ -393,13 +543,27 @@ async fn a_failed_start_removes_the_copy_and_says_so() {
         send_fails: true,
         ..Default::default()
     });
-    let CaptureStage::Failed(message) = Start::new(&client, &capture).run().await else {
+    let mut start = Start::new(&client, &capture);
+    let CaptureStage::Failed(message) = start.run().await else {
         panic!("the failure was not shown");
     };
-    assert!(
-        message.contains("The capture was not analyzed"),
-        "{message}"
-    );
+    assert!(message.contains("send refused"), "{message}");
+    assert!(!capture.path.exists());
+    assert_eq!(start.selected(), at("default", "earlier"));
+    assert!(!start.is_sending());
+}
+
+#[tokio::test]
+async fn a_start_without_an_answer_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let capture = capture(&dir);
+    let limit = Duration::from_millis(200);
+    let mut start = Start::with(&slow_client(), &capture, Some(agent("default")), limit);
+    assert_eq!(start.run().await, CaptureStage::Sending(capture.clone()));
+    let CaptureStage::Failed(message) = start.run_for(limit * 2).await else {
+        panic!("the start did not end");
+    };
+    assert!(message.contains("did not answer in time"), "{message}");
     assert!(!capture.path.exists());
 }
 
@@ -407,15 +571,86 @@ async fn a_failed_start_removes_the_copy_and_says_so() {
 async fn a_start_that_was_withdrawn_changes_nothing_when_it_ends() {
     let dir = tempfile::tempdir().unwrap();
     let capture = capture(&dir);
-    let client = Arc::new(FakeClient {
-        answer: Some(tokio::sync::Semaphore::new(0)),
-        ..Default::default()
-    });
+    let client = slow_client();
     let mut start = Start::new(&client, &capture);
     start.run().await;
     // What a disconnect does.
-    let mut stage = start.stage;
-    start.dom.in_runtime(|| stage.set(CaptureStage::Idle));
-    client.answer.as_ref().unwrap().add_permits(1);
+    start
+        .change(|mut stage, _| stage.set(CaptureStage::Idle))
+        .await;
+    let_answer_arrive(&client);
     assert_eq!(start.run().await, CaptureStage::Idle);
+    assert_eq!(start.selected(), at("default", "earlier"));
+}
+
+#[tokio::test]
+async fn a_cancelled_start_leaves_the_same_file_added_again_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = capture(&dir);
+    let late = Arc::new(tokio::sync::Semaphore::new(0));
+    let client = Arc::new(FakeClient {
+        answer: Some(tokio::sync::Semaphore::new(0)),
+        late_failure: Mutex::new(Some(late.clone())),
+        ..Default::default()
+    });
+    let mut start = Start::new(&client, &first);
+    assert_eq!(start.run().await, CaptureStage::Starting(first.clone()));
+    // Cancel, which frees the name, and add the file again.
+    std::fs::remove_file(&first.path).unwrap();
+    start
+        .change(|mut stage, _| stage.set(CaptureStage::Idle))
+        .await;
+    let second = capture(&dir);
+    assert_eq!(second.path, first.path);
+    let agreed = CaptureStage::Agreed(second.clone());
+    start.change(|mut stage, _| stage.set(agreed)).await;
+    let sending = CaptureStage::Sending(second.clone());
+    assert_eq!(start.run().await, sending);
+
+    late.add_permits(1);
+    assert_eq!(start.run().await, sending);
+    assert!(second.path.exists());
+}
+
+// ---- chat lists ----
+
+fn chat_of(agent: &str) -> ConversationInfo {
+    ConversationInfo {
+        id: agent.to_string(),
+        title: agent.to_string(),
+        summary: None,
+        updated_at: String::new(),
+    }
+}
+
+#[tokio::test]
+async fn the_sidebar_never_lists_the_chats_of_every_agent() {
+    use crate::components::sidebar::own_conversations;
+    let mut client = FakeClient {
+        known: vec![agent("capture agent")],
+        ..Default::default()
+    };
+    assert!(own_conversations(&client, "pick").await.is_none());
+
+    client.known.push(AgentInfo {
+        name: "pick".to_string(),
+        ..agent("own")
+    });
+    let listed = own_conversations(&client, "pick").await.unwrap();
+    assert_eq!(listed[0].id, "own");
+}
+
+#[test]
+fn history_that_loads_after_a_switch_is_not_shown_under_the_new_agent() {
+    let dom = VirtualDom::new(|| rsx! {});
+    dom.in_scope(ScopeId::ROOT, || {
+        let selected = Signal::new(Some(agent("default")));
+        let shown = Signal::new(Vec::new());
+        let show = |agent| {
+            super::super::show_history_of(agent, vec![chat_of(agent)], selected, shown);
+            shown.peek().len()
+        };
+        assert_eq!(show("capture agent"), 0);
+        assert_eq!(show("default"), 1);
+    });
 }

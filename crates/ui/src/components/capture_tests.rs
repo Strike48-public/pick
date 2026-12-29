@@ -174,10 +174,7 @@ async fn import_reports_a_failed_copy() {
 
 #[test]
 fn a_copied_capture_waits_for_the_user_to_agree() {
-    let capture = CaptureRequest {
-        file: "office.pcap".to_string(),
-        path: "/workspace/office.pcap".into(),
-    };
+    let capture = CaptureRequest::new("office.pcap".into(), "/workspace/office.pcap".into());
     let asked = CaptureStage::Confirm(capture.clone());
     assert_eq!(after_import(Ok(capture)), asked);
     let failed = CaptureStage::Failed("disk is full".to_string());
@@ -186,10 +183,7 @@ fn a_copied_capture_waits_for_the_user_to_agree() {
 
 fn copied(workspace: &Path) -> CaptureRequest {
     let path = capture_file(workspace, "copy.pcap");
-    CaptureRequest {
-        file: "copy.pcap".to_string(),
-        path,
-    }
+    CaptureRequest::new("copy.pcap".to_string(), path)
 }
 
 #[tokio::test]
@@ -224,6 +218,21 @@ async fn a_copy_that_is_gone_is_not_handed_over() {
     std::fs::remove_file(&capture.path).unwrap();
     let refused = make_ready(capture, true, found(), || true).await;
     assert_eq!(refused, Err(COPY_GONE.to_string()));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_folder_that_became_a_link_keeps_its_files() {
+    let workspace = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let not_the_copy = capture_file(elsewhere.path(), "office.pcap");
+    std::fs::create_dir(workspace.path().join("captures")).unwrap();
+    let folder = workspace.path().join(IMPORT_DIR);
+    std::os::unix::fs::symlink(elsewhere.path(), &folder).unwrap();
+    let capture = CaptureRequest::new("office.pcap".into(), folder.join("office.pcap"));
+    let problem = remove_copy(&capture).unwrap_err();
+    assert!(problem.contains("replaced by a link"), "{problem}");
+    assert!(not_the_copy.exists());
 }
 
 // ---- components ----
@@ -399,6 +408,14 @@ fn a_started_chat_can_be_opened_from_another_page() {
     assert!(dialog.html().contains(STARTED), "{}", dialog.html());
     dialog.click(0);
     assert_eq!(dialog.agreed.borrow().len(), 1);
+}
+
+#[test]
+fn a_started_chat_can_be_dismissed() {
+    let dialog = Dialog::new(started());
+    dialog.click(1);
+    assert_eq!(dialog.stage(), CaptureStage::Idle);
+    assert!(dialog.agreed.borrow().is_empty());
 }
 
 #[tokio::test]
@@ -613,10 +630,8 @@ fn adding_starts_a_copy_or_says_why_not() {
 
 #[test]
 fn a_second_capture_does_not_replace_one_that_waits() {
-    let waiting = CaptureStage::Agreed(CaptureRequest {
-        file: "first.pcap".to_string(),
-        path: "/workspace/first.pcap".into(),
-    });
+    let first = CaptureRequest::new("first.pcap".into(), "/workspace/first.pcap".into());
+    let waiting = CaptureStage::Agreed(first);
     let after = stage_after_adding(&["b.pcap"], waiting, ConnectorStatus::Registered);
     assert!(after.contains("first.pcap"), "{after}");
 }

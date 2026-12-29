@@ -7,10 +7,11 @@
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use dioxus::html::HasFileData;
 use dioxus::prelude::*;
-use pentest_core::capture_import::import_capture;
+use pentest_core::capture_import::{import_capture, IMPORT_DIR};
 use pentest_core::matrix::AgentInfo;
 use pentest_core::state::ConnectorStatus;
 
@@ -37,9 +38,17 @@ pub struct CaptureRequest {
     pub file: String,
     /// Where the copy is on this machine.
     pub path: PathBuf,
+    /// Tells it apart from an earlier capture whose file name was free again.
+    added: u64,
 }
 
 impl CaptureRequest {
+    pub(super) fn new(file: String, path: PathBuf) -> Self {
+        static ADDED: AtomicU64 = AtomicU64::new(0);
+        let added = ADDED.fetch_add(1, Ordering::Relaxed);
+        Self { file, path, added }
+    }
+
     /// The name of the copy. It differs from the original when a capture of
     /// that name was already there.
     pub fn file_name(&self) -> String {
@@ -163,7 +172,7 @@ fn copy_into(source: &Path, workspace: &Path) -> Result<CaptureRequest, String> 
         .map_err(|error| format!("Pick could not open \"{name}\": {error}"))?;
     let file = import_capture(reader, &name, workspace).map_err(|error| error.to_string())?;
     let path = workspace.join(&file);
-    Ok(CaptureRequest { file, path })
+    Ok(CaptureRequest::new(file, path))
 }
 
 fn file_name(path: &Path) -> String {
@@ -214,7 +223,16 @@ pub(super) fn give_up(capture: &CaptureRequest, problem: String) -> String {
 }
 
 fn remove_copy(capture: &CaptureRequest) -> Result<(), String> {
-    match std::fs::remove_file(&capture.path) {
+    // Tools can write to the workspace. Behind a link, this would be another
+    // folder's file.
+    let folders = Path::new(IMPORT_DIR).components().count();
+    let mut folders = capture.path.ancestors().skip(1).take(folders);
+    let removed = if folders.any(Path::is_symlink) {
+        Err(std::io::Error::other("its folder was replaced by a link"))
+    } else {
+        std::fs::remove_file(&capture.path)
+    };
+    match removed {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(format!(
             "Pick could not remove its copy, {}: {error}. Delete it yourself if you do not \
              want it there until you disconnect.",
@@ -309,6 +327,13 @@ pub fn CaptureDialog(
         CaptureStage::Started(_) => rsx! {
             div { class: "capture-progress", role: "status",
                 span { "{STARTED}" }
+                // Easy mode has no page that shows this chat.
+                Button {
+                    variant: ButtonVariant::Outline,
+                    size: ButtonSize::Small,
+                    on_click: move |_| stage.set(CaptureStage::Idle),
+                    "Dismiss"
+                }
                 Button {
                     variant: ButtonVariant::Primary,
                     size: ButtonSize::Small,

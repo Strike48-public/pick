@@ -3,7 +3,9 @@
 //! Text inside a capture can try to instruct the agent, so it can only call
 //! `tshark`. The default agent can run commands and must never get a capture.
 
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use dioxus::prelude::*;
 use pentest_core::config::CONNECTOR_TYPE;
@@ -11,6 +13,10 @@ use pentest_core::matrix::{AgentInfo, ChatClient, CreateAgentInput, UpdateAgentI
 
 use super::assistant_setup_failure_message;
 use crate::components::capture::{check_copy, give_up, CaptureChat, CaptureRequest, CaptureStage};
+
+/// How long starting the chat may take. The requests have no limit of their own,
+/// and a start that never ends would block the chat and the next capture.
+pub(super) const START_LIMIT: Duration = Duration::from_secs(120);
 
 const CAPTURE_AGENT_SUFFIX: &str = "-capture";
 
@@ -97,6 +103,84 @@ async fn ensure_capture_agent(
     }
 }
 
+/// The parts of the chat panel that a capture chat uses or takes over.
+#[derive(Clone, Copy)]
+pub(super) struct PanelSignals {
+    pub selected_agent: Signal<Option<AgentInfo>>,
+    pub agents: Signal<Vec<AgentInfo>>,
+    pub conversation_id: Signal<Option<String>>,
+    pub agent_conversations: Signal<HashMap<String, String>>,
+    pub is_sending: Signal<bool>,
+    /// A capture chat is starting, which is why `is_sending` is set.
+    pub capture_starting: Signal<bool>,
+    /// A prompt from another page that the panel has not sent yet.
+    pub send_mailbox: Option<Signal<Option<String>>>,
+}
+
+/// Call `start` for an agreed capture, and switch the panel to its chat once it
+/// has started. Both wait until the panel has loaded its own agent, which would
+/// otherwise replace the capture agent. A prompt that was queued meanwhile was
+/// meant for the agent selected now, so it is sent before the switch.
+pub(super) fn use_capture_chat(
+    mut stage: Signal<CaptureStage>,
+    panel: PanelSignals,
+    start: impl Fn(CaptureRequest) + 'static,
+    mut on_shown: impl FnMut(&AgentInfo) + 'static,
+) {
+    let PanelSignals {
+        mut selected_agent,
+        mut agents,
+        mut conversation_id,
+        mut agent_conversations,
+        mut is_sending,
+        mut capture_starting,
+        send_mailbox,
+    } = panel;
+    use_effect(move || {
+        let now = stage();
+        let starting = matches!(now, CaptureStage::Starting(_) | CaptureStage::Sending(_));
+        if starting != *capture_starting.peek() {
+            capture_starting.set(starting);
+            is_sending.set(starting);
+        }
+        if selected_agent.read().is_none() || is_sending() {
+            return;
+        }
+        match now {
+            CaptureStage::Agreed(capture) => start(capture),
+            CaptureStage::Started(chat) => {
+                if send_mailbox.is_some_and(|mailbox| mailbox.read().is_some()) {
+                    return;
+                }
+                stage.set(CaptureStage::Idle);
+                let CaptureChat {
+                    agent,
+                    conversation_id: chat_id,
+                } = chat;
+                {
+                    // Keep the current conversation for when the user switches back.
+                    let mut conversations = agent_conversations.write();
+                    if let (Some(old_agent), Some(old_chat)) = (
+                        selected_agent.peek().as_ref(),
+                        conversation_id.peek().clone(),
+                    ) {
+                        conversations.insert(old_agent.id.clone(), old_chat);
+                    }
+                    conversations.insert(agent.id.clone(), chat_id.clone());
+                }
+                if !agents.peek().iter().any(|known| known.id == agent.id) {
+                    agents.write().push(agent.clone());
+                }
+                on_shown(&agent);
+                selected_agent.set(Some(agent));
+                // The subscription loads the first message and streams the reply.
+                conversation_id.set(Some(chat_id));
+            }
+            _ => {}
+        }
+    });
+}
+
 /// Start the chat for an agreed capture and move `stage` along with it. The
 /// task belongs to the app: leaving the chat page while the message is on its
 /// way must neither drop it nor send it again.
@@ -106,6 +190,7 @@ pub(super) fn begin_capture_chat<C: ChatClient + 'static>(
     connector_name: String,
     capture: CaptureRequest,
     mut stage: Signal<CaptureStage>,
+    limit: Duration,
 ) {
     let starting = CaptureStage::Starting(capture.clone());
     let sending = CaptureStage::Sending(capture.clone());
@@ -120,15 +205,17 @@ pub(super) fn begin_capture_chat<C: ChatClient + 'static>(
             }
             wanted
         };
-        let started = start_capture_chat(
+        let start = start_capture_chat(
             &*client,
             &tenant_id,
             &connector_name,
             &capture,
             still_wanted,
             begin_send,
-        )
-        .await;
+        );
+        let started = tokio::time::timeout(limit, start)
+            .await
+            .unwrap_or_else(|_| Err("Strike48 did not answer in time.".to_string()));
         // Cancelled or disconnected, which already removed the copy.
         if !still_wanted() && *stage.peek() != sending {
             return;
@@ -138,7 +225,7 @@ pub(super) fn begin_capture_chat<C: ChatClient + 'static>(
             Ok(None) => {}
             Err(problem) => stage.set(CaptureStage::Failed(give_up(
                 &capture,
-                format!("{problem} The capture was not analyzed. Add it again to retry."),
+                format!("{problem} Add the capture again to retry."),
             ))),
         }
     });

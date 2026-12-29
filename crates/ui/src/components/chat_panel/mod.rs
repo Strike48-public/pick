@@ -460,7 +460,7 @@ pub fn ChatPanel(props: ChatPanelProps) -> Element {
     // reset of the turn state, never by the stream. A Stop result is applied
     // only if the counter is unchanged since the press.
     let mut turn_seq = use_signal(|| 0u64);
-    let mut capture_starting = use_signal(|| false);
+    let capture_starting = use_signal(|| false);
     let mut error_msg = use_signal(|| None::<String>);
     // Subtle inline notice driven by the stream applier — distinct from
     // `error_msg` (which renders the loud red banner for call-failures). Used for
@@ -596,14 +596,13 @@ pub fn ChatPanel(props: ChatPanelProps) -> Element {
                 return; // already loaded for this agent
             }
             last_loaded_agent.set(Some(agent_id.clone()));
+            // Opening a chat keeps the selected agent, so never offer another agent's.
+            conversation_list.set(Vec::new());
             let client = make_client();
             history_loading.set(true);
             spawn(async move {
                 match client.list_conversations(Some(&agent_id)).await {
-                    Ok(mut list) => {
-                        list.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-                        conversation_list.set(list);
-                    }
+                    Ok(list) => show_history_of(&agent_id, list, selected_agent, conversation_list),
                     Err(e) => tracing::warn!("Failed to load conversation list on select: {}", e),
                 }
                 history_loading.set(false);
@@ -1227,10 +1226,8 @@ pub fn ChatPanel(props: ChatPanelProps) -> Element {
                 history_loading.set(true);
                 spawn(async move {
                     match client.list_conversations(Some(&agent_id)).await {
-                        Ok(mut list) => {
-                            // Sort by updated_at in reverse order (newest first)
-                            list.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-                            conversation_list.set(list);
+                        Ok(list) => {
+                            show_history_of(&agent_id, list, selected_agent, conversation_list)
                         }
                         Err(e) => tracing::warn!("Failed to fetch conversation list: {}", e),
                     }
@@ -1382,68 +1379,44 @@ pub fn ChatPanel(props: ChatPanelProps) -> Element {
 
     // Start the chat for an agreed capture, and show it once it has started. It
     // never goes through `send_message`, which would hand it to the selected
-    // agent. Both wait until the panel has loaded its own agent, which would
-    // otherwise replace the capture agent.
-    if let Some(mut stage) = props.capture_stage {
+    // agent.
+    if let Some(stage) = props.capture_stage {
         let make_client = make_client.clone();
         let tenant_id = props.tenant_id.clone();
-        use_effect(move || {
-            let now = stage();
-            let starting = matches!(now, CaptureStage::Starting(_) | CaptureStage::Sending(_));
-            if starting != *capture_starting.peek() {
-                capture_starting.set(starting);
-                is_sending.set(starting);
+        let panel = capture_agent::PanelSignals {
+            selected_agent,
+            agents,
+            conversation_id,
+            agent_conversations,
+            is_sending,
+            capture_starting,
+            send_mailbox: props.send_mailbox,
+        };
+        let start = move |capture| {
+            capture_agent::begin_capture_chat(
+                make_client(),
+                tenant_id.clone(),
+                crate::session::get_connector_name(),
+                capture,
+                stage,
+                capture_agent::START_LIMIT,
+            );
+        };
+        capture_agent::use_capture_chat(stage, panel, start, move |agent| {
+            if let Some(mut out) = props.selected_agent_out {
+                out.set(Some(agent.id.clone()));
             }
-            if selected_agent.read().is_none() {
-                return;
-            }
-            if let CaptureStage::Agreed(capture) = now {
-                if !is_sending() {
-                    let name = crate::session::get_connector_name();
-                    let tenant_id = tenant_id.clone();
-                    capture_agent::begin_capture_chat(
-                        make_client(),
-                        tenant_id,
-                        name,
-                        capture,
-                        stage,
-                    );
-                }
-            } else if let CaptureStage::Started(chat) = now {
-                stage.set(CaptureStage::Idle);
-
-                // Keep the current conversation for when the user switches back.
-                if let Some(old_agent) = selected_agent.peek().as_ref() {
-                    if let Some(cid) = conversation_id.peek().clone() {
-                        agent_conversations
-                            .write()
-                            .insert(old_agent.id.clone(), cid);
-                    }
-                }
-                agent_conversations
-                    .write()
-                    .insert(chat.agent.id.clone(), chat.conversation_id.clone());
-                if !agents.peek().iter().any(|a| a.id == chat.agent.id) {
-                    agents.write().push(chat.agent.clone());
-                }
-                if let Some(mut out) = props.selected_agent_out {
-                    out.set(Some(chat.agent.id.clone()));
-                }
-                selected_agent.set(Some(chat.agent));
-                messages.set(Vec::new());
-                pending_validator_apply.set(None);
-                show_history.set(false);
-                error_msg.set(None);
-                chat_notice.set(None);
-                turn_stopped.set(false);
-                turn_seq.with_mut(|n| *n = n.wrapping_add(1));
-                user_scrolled_up.set(false);
-                agent_thinking.set(true);
-                agent_status_text.set("Reading the capture...".to_string());
-                // The subscription loads the first message and streams the reply.
-                conversation_id.set(Some(chat.conversation_id));
-                notify_conversations_changed(refresh_convos);
-            }
+            messages.set(Vec::new());
+            pending_validator_apply.set(None);
+            show_history.set(false);
+            error_msg.set(None);
+            chat_notice.set(None);
+            turn_stopped.set(false);
+            turn_seq.with_mut(|n| *n = n.wrapping_add(1));
+            user_scrolled_up.set(false);
+            agent_thinking.set(true);
+            agent_status_text.set("Reading the capture...".to_string());
+            notify_conversations_changed(refresh_convos);
         });
     }
 
@@ -1527,10 +1500,8 @@ pub fn ChatPanel(props: ChatPanelProps) -> Element {
                 history_loading.set(true);
                 spawn(async move {
                     match client.list_conversations(Some(&agent_id)).await {
-                        Ok(mut list) => {
-                            // Sort by updated_at in reverse order (newest first)
-                            list.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-                            conversation_list.set(list);
+                        Ok(list) => {
+                            show_history_of(&agent_id, list, selected_agent, conversation_list)
                         }
                         Err(e) => tracing::warn!("Failed to refresh conversation list: {}", e),
                     }
@@ -1552,10 +1523,8 @@ pub fn ChatPanel(props: ChatPanelProps) -> Element {
                     history_loading.set(true);
                     spawn(async move {
                         match client.list_conversations(Some(&agent_id)).await {
-                            Ok(mut list) => {
-                                // Sort by updated_at in reverse order (newest first)
-                                list.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-                                conversation_list.set(list);
+                            Ok(list) => {
+                                show_history_of(&agent_id, list, selected_agent, conversation_list)
                             }
                             Err(e) => tracing::warn!("Failed to fetch conversation list: {}", e),
                         }
@@ -1580,9 +1549,8 @@ pub fn ChatPanel(props: ChatPanelProps) -> Element {
                 history_loading.set(true);
                 spawn(async move {
                     match client.list_conversations(Some(&agent_id)).await {
-                        Ok(mut list) => {
-                            list.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-                            conversation_list.set(list);
+                        Ok(list) => {
+                            show_history_of(&agent_id, list, selected_agent, conversation_list)
                         }
                         Err(e) => tracing::warn!("Failed to refresh conversation list: {}", e),
                     }
@@ -2232,6 +2200,27 @@ pub fn ChatPanel(props: ChatPanelProps) -> Element {
                 }
             }
         }
+    }
+}
+
+/// Show `list`, the chats of `agent_id`, newest first. It is dropped when
+/// another agent was selected while it loaded: opening a chat keeps the selected
+/// agent, and a follow-up in a capture chat must not reach an agent that can run
+/// commands.
+fn show_history_of(
+    agent_id: &str,
+    mut list: Vec<ConversationInfo>,
+    selected_agent: Signal<Option<AgentInfo>>,
+    mut conversation_list: Signal<Vec<ConversationInfo>>,
+) {
+    if selected_agent
+        .peek()
+        .as_ref()
+        .map(|agent| agent.id.as_str())
+        == Some(agent_id)
+    {
+        list.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        conversation_list.set(list);
     }
 }
 
