@@ -4,6 +4,7 @@ use dioxus::prelude::*;
 use pentest_core::terminal::TerminalLine;
 use pentest_platform::WifiConnectionStatus;
 
+use super::capture::CaptureCard;
 use super::icons::{Bolt, Info, MessageCircle, Network, ScrollText, Shield, Terminal, Wifi};
 use crate::platform_helper;
 
@@ -45,6 +46,9 @@ pub fn Dashboard(
     /// Callback to show the WiFi warning dialog at the top level (outside overflow containers).
     #[props(default)]
     on_wifi_warning: EventHandler<(WifiConnectionStatus, String)>,
+    /// Takes a chosen packet capture. The card is shown only when this is set.
+    #[props(default)]
+    on_capture_files: Option<EventHandler<Vec<std::path::PathBuf>>>,
 ) -> Element {
     let last_five: Vec<&TerminalLine> = recent_lines.iter().rev().take(5).collect();
     let wifi_adapter = use_memo(move || wifi_adapter.clone());
@@ -71,6 +75,10 @@ pub fn Dashboard(
                             }
                         }
                     }
+                }
+
+                if let Some(on_files) = on_capture_files {
+                    CaptureCard { on_files }
                 }
 
                 // Quick actions grid — responsive tiles, each opens chat with a

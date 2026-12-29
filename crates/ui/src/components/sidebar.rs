@@ -143,7 +143,13 @@ pub fn Sidebar(
                     None
                 }
             };
-            match client.list_conversations(agent_id.as_deref()).await {
+            // Never list every agent's conversations instead: opening one here
+            // keeps the selected agent, and a follow-up in a capture chat must
+            // not reach an agent that can run commands.
+            let Some(agent_id) = agent_id else {
+                return;
+            };
+            match client.list_conversations(Some(&agent_id)).await {
                 Ok(mut list) => {
                     // Sort by updated_at in reverse order (newest first)
                     list.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));

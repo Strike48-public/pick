@@ -5,6 +5,7 @@
 //! Drag-to-resize on the left edge (mirroring the sidebar pattern).
 
 mod agent_selector;
+mod capture_agent;
 mod constants;
 mod history;
 mod input;
@@ -25,6 +26,7 @@ use std::sync::Arc;
 
 use super::app_layout::ConversationRefresh;
 use super::button::{Button, ButtonSize, ButtonVariant};
+use super::capture::CaptureStage;
 use agent_selector::ChatHeader;
 pub use agent_selector::{ChatHeaderActions, ChatHeaderCtx};
 use constants::*;
@@ -353,6 +355,9 @@ fn apply_validator_reply(
     }
 }
 
+const CAPTURE_STARTING: &str =
+    "Pick is opening the chat for your capture. Try again once it has opened.";
+
 /// Props for the ChatPanel component.
 #[derive(Props, Clone, PartialEq)]
 pub struct ChatPanelProps {
@@ -381,6 +386,10 @@ pub struct ChatPanelProps {
     /// sets — conflating them leaked easy-mode copy into the expert shell.
     #[props(default)]
     pub easy_mode: bool,
+    /// A packet capture in [`CaptureStage::Agreed`] opens a new conversation with
+    /// the capture agent, whichever agent is selected.
+    #[props(default)]
+    pub capture_stage: Option<Signal<CaptureStage>>,
     /// Mailbox to open a specific conversation by ID (set by sidebar recent conversations).
     #[props(default)]
     pub open_conversation_id: Option<Signal<Option<String>>>,
@@ -451,6 +460,7 @@ pub fn ChatPanel(props: ChatPanelProps) -> Element {
     // reset of the turn state, never by the stream. A Stop result is applied
     // only if the counter is unchanged since the press.
     let mut turn_seq = use_signal(|| 0u64);
+    let mut capture_starting = use_signal(|| false);
     let mut error_msg = use_signal(|| None::<String>);
     // Subtle inline notice driven by the stream applier — distinct from
     // `error_msg` (which renders the loud red banner for call-failures). Used for
@@ -1370,6 +1380,73 @@ pub fn ChatPanel(props: ChatPanelProps) -> Element {
         }
     });
 
+    // Start the chat for an agreed capture, and show it once it has started. It
+    // never goes through `send_message`, which would hand it to the selected
+    // agent. Both wait until the panel has loaded its own agent, which would
+    // otherwise replace the capture agent.
+    if let Some(mut stage) = props.capture_stage {
+        let make_client = make_client.clone();
+        let tenant_id = props.tenant_id.clone();
+        use_effect(move || {
+            let now = stage();
+            let starting = matches!(now, CaptureStage::Starting(_) | CaptureStage::Sending(_));
+            if starting != *capture_starting.peek() {
+                capture_starting.set(starting);
+                is_sending.set(starting);
+            }
+            if selected_agent.read().is_none() {
+                return;
+            }
+            if let CaptureStage::Agreed(capture) = now {
+                if !is_sending() {
+                    let name = crate::session::get_connector_name();
+                    let tenant_id = tenant_id.clone();
+                    capture_agent::begin_capture_chat(
+                        make_client(),
+                        tenant_id,
+                        name,
+                        capture,
+                        stage,
+                    );
+                }
+            } else if let CaptureStage::Started(chat) = now {
+                stage.set(CaptureStage::Idle);
+
+                // Keep the current conversation for when the user switches back.
+                if let Some(old_agent) = selected_agent.peek().as_ref() {
+                    if let Some(cid) = conversation_id.peek().clone() {
+                        agent_conversations
+                            .write()
+                            .insert(old_agent.id.clone(), cid);
+                    }
+                }
+                agent_conversations
+                    .write()
+                    .insert(chat.agent.id.clone(), chat.conversation_id.clone());
+                if !agents.peek().iter().any(|a| a.id == chat.agent.id) {
+                    agents.write().push(chat.agent.clone());
+                }
+                if let Some(mut out) = props.selected_agent_out {
+                    out.set(Some(chat.agent.id.clone()));
+                }
+                selected_agent.set(Some(chat.agent));
+                messages.set(Vec::new());
+                pending_validator_apply.set(None);
+                show_history.set(false);
+                error_msg.set(None);
+                chat_notice.set(None);
+                turn_stopped.set(false);
+                turn_seq.with_mut(|n| *n = n.wrapping_add(1));
+                user_scrolled_up.set(false);
+                agent_thinking.set(true);
+                agent_status_text.set("Reading the capture...".to_string());
+                // The subscription loads the first message and streams the reply.
+                conversation_id.set(Some(chat.conversation_id));
+                notify_conversations_changed(refresh_convos);
+            }
+        });
+    }
+
     // Consume messages from the send mailbox.
     // Wrapped in use_effect so it only fires when the mailbox signal changes,
     // avoiding an infinite re-render loop when selected_agent is None or is_sending.
@@ -1532,6 +1609,10 @@ pub fn ChatPanel(props: ChatPanelProps) -> Element {
     let on_validate_findings = EventHandler::new({
         let make_client = make_client.clone();
         move |_: ()| {
+            if capture_starting() {
+                error_msg.set(Some(CAPTURE_STARTING.to_string()));
+                return;
+            }
             let scope = crate::session::active_evidence_scope();
             let snapshot = crate::session::evidence_snapshot_for(&scope);
             let engagement = pentest_core::orchestrator::EngagementInfo::new(
@@ -1684,6 +1765,10 @@ pub fn ChatPanel(props: ChatPanelProps) -> Element {
     let on_generate_report = EventHandler::new({
         let make_client = make_client.clone();
         move |_: ()| {
+            if capture_starting() {
+                error_msg.set(Some(CAPTURE_STARTING.to_string()));
+                return;
+            }
             // Gate the evidence graph before doing anything UI-visible.
             let snapshot = crate::session::evidence_snapshot();
             let engagement = pentest_core::orchestrator::EngagementInfo::new(

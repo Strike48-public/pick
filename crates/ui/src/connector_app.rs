@@ -19,10 +19,10 @@ use pentest_core::tools::ToolRegistry;
 use crate::auth_flow::{reduce, AuthEvent, AuthFlow};
 use crate::components::icons::MessageCircle;
 use crate::components::{
-    add_not_removed, report_start, AppLayout, ChatPanel, ConfigForm, ConnectingScreen,
-    ConnectingStep, Dashboard, EasyModeShell, FileBrowser, InteractiveShell, NavPage,
-    NotRemovedNotice, PostExploitPanel, SettingsPage, Terminal, ToolsPage, WslInstallBanner,
-    STRIKE48_SIDEBAR_LOGO_SVG,
+    add_capture, add_not_removed, report_start, AppLayout, CaptureDialog, CaptureDropArea,
+    CaptureStage, ChatPanel, ConfigForm, ConnectingScreen, ConnectingStep, Dashboard,
+    EasyModeShell, FileBrowser, InteractiveShell, NavPage, NotRemovedNotice, PostExploitPanel,
+    SettingsPage, Terminal, ToolsPage, WslInstallBanner, STRIKE48_SIDEBAR_LOGO_SVG,
 };
 use crate::download_manager::is_blackarch_ready;
 use crate::logs_feed::use_ui_log_lines;
@@ -52,6 +52,10 @@ pub struct ConnectorAppConfig {
     /// the app opens. Set it in every app that lets the user import a capture,
     /// because it also takes the lock that protects an import from other copies.
     pub remove_leftover_captures: bool,
+    /// Whether the user can add a packet capture by dropping or choosing a file.
+    /// Only for an app that runs on the user's own machine, and only together
+    /// with `remove_leftover_captures`.
+    pub capture_import: bool,
     /// Whether to start the internal liveview server when connecting.
     pub start_liveview_server: bool,
     /// Whether to inject CSS via inline `<style>` elements in the RSX.
@@ -162,6 +166,13 @@ pub struct ConnectorPagesProps {
     chat_mailbox: Signal<Option<String>>,
     /// Mailbox for opening a specific conversation by ID.
     conversation_mailbox: Signal<Option<String>>,
+    /// Takes packet captures from the Dashboard and Files pages. `None` hides
+    /// the card and the drop area.
+    #[props(default)]
+    on_capture_files: Option<EventHandler<Vec<std::path::PathBuf>>>,
+    /// How far adding a capture has come. The chat picks up an agreed one.
+    #[props(default)]
+    capture_stage: Option<Signal<CaptureStage>>,
     /// Chat-level auth events (ChatReady, ChatAuthDead) → auth-flow dispatch, so
     /// expert mode reacts to an expired chat token the same way easy mode does
     /// (surfacing the re-sign-in overlay). Defaults to a no-op.
@@ -184,7 +195,12 @@ pub fn ConnectorPages(props: ConnectorPagesProps) -> Element {
     let on_open_shell = props.on_open_shell;
 
     rsx! {
-        div { class: "tab-content",
+        CaptureDropArea {
+            class: "tab-content",
+            active: matches!(page, NavPage::Dashboard | NavPage::Files)
+                && props.capture_stage.is_some_and(|stage| stage() == CaptureStage::Idle),
+            on_files: props.on_capture_files,
+
             // Dashboard
             if page == NavPage::Dashboard {
                 Dashboard {
@@ -193,6 +209,7 @@ pub fn ConnectorPages(props: ConnectorPagesProps) -> Element {
                     on_open_shell: move |_| on_open_shell.call(()),
                     recent_lines: terminal_lines.read().clone(),
                     wifi_adapter: props.wifi_adapter.clone(),
+                    on_capture_files: props.on_capture_files,
                 }
             }
 
@@ -244,6 +261,7 @@ pub fn ConnectorPages(props: ConnectorPagesProps) -> Element {
                     tenant_id: props.tenant_id.clone(),
                     on_close: move |_| {},
                     send_mailbox: props.chat_mailbox,
+                    capture_stage: props.capture_stage,
                     full_page: true,
                     open_conversation_id: props.conversation_mailbox,
                     on_chat_event: move |ev| props.on_chat_event.call(ev),
@@ -505,6 +523,11 @@ pub fn connector_app(cfg: ConnectorAppConfig) -> Element {
     let mut connecting_step: Signal<Option<ConnectingStep>> = use_signal(|| None);
     let mut active_page = use_signal(|| NavPage::Dashboard);
     let workspace_path: Signal<Option<String>> = use_signal(|| None);
+    let capture_stage = use_signal(CaptureStage::default);
+    let add_files = use_callback(move |files| {
+        add_capture(capture_stage, files, status, workspace_path.peek().clone())
+    });
+    let on_capture_files = cfg.capture_import.then_some(add_files);
     // Lines already there at mount (the restored previous session) are not unread.
     let mut last_seen_terminal_count = use_signal(|| terminal_lines.peek().len());
     // Error visible on the Connect screen. Connect-phase failures (validation,
@@ -1269,6 +1292,13 @@ pub fn connector_app(cfg: ConnectorAppConfig) -> Element {
 
         div { class: "{root_class}",
             NotRemovedNotice { message: not_removed_notice }
+            if cfg.capture_import {
+                CaptureDialog {
+                    stage: capture_stage,
+                    status,
+                    open_chat: move |_| active_page.set(NavPage::Chat),
+                }
+            }
             if easy_mode() {
                 {
                     let host = config.read().host.clone();
@@ -1635,6 +1665,8 @@ pub fn connector_app(cfg: ConnectorAppConfig) -> Element {
                                     tenant_id: config.read().tenant_id.clone(),
                                     chat_mailbox,
                                     conversation_mailbox,
+                                    on_capture_files,
+                                    capture_stage: Some(capture_stage),
                                 }
                             }
                         }
