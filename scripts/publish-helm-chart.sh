@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
-# publish-helm-chart.sh - Publish a packaged Helm chart, retrying the two
-# failures seen in CI.
+# publish-helm-chart.sh - Set a Helm chart's version and publish the package,
+# retrying the two failures seen in CI.
 #
 # Usage:
+#   publish-helm-chart.sh stamp <vX.Y.Z tag> <chart directory>
 #   publish-helm-chart.sh oci   <chart.tgz> <oci://registry/namespace>
 #   publish-helm-chart.sh pages <chart.tgz> <gh-pages checkout> <repo URL>
 #
+# stamp: Chart.yaml on main holds a placeholder. Anything but a vX.Y.Z or
+#        vX.Y.Z-PRERELEASE tag is refused.
 # oci:   GHCR can answer "not found" when Helm tags the manifest it has just
 #        uploaded. Pushing the same package again is safe.
 # pages: another run can move gh-pages between our checkout and our push. Each
@@ -20,8 +23,21 @@ readonly ATTEMPTS="${PUBLISH_ATTEMPTS:-5}"
 readonly DELAY="${PUBLISH_DELAY:-5}"
 
 usage() {
-    sed -n '5,7p' "${BASH_SOURCE[0]}" >&2
+    sed -n '5,8p' "${BASH_SOURCE[0]}" >&2
     exit 2
+}
+
+stamp() {
+    local tag="$1" file="$2/Chart.yaml" version
+    if ! [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+        # Not echoed: a newline in it could put a workflow command in the log.
+        echo "The tag is not vX.Y.Z or vX.Y.Z-PRERELEASE." >&2
+        return 1
+    fi
+    version="${tag#v}"
+    sed -i.bak -e "s/^version:.*/version: ${version}/" \
+        -e "s/^appVersion:.*/appVersion: \"${version}\"/" "$file"
+    rm "$file.bak"
 }
 
 push_oci() {
@@ -55,6 +71,10 @@ retry() {
     return 1
 }
 
+if [[ "${1:-}:$#" == stamp:3 ]]; then
+    stamp "$2" "$3"
+    exit
+fi
 [[ $# -ge 2 && -f "$2" ]] || usage
 case "$1:$#" in
     oci:3) retry push_oci "$2" "$3" ;;

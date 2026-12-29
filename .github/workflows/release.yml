@@ -1031,3 +1031,27 @@ jobs:
 
             See `SHA256SUMS.txt` for file checksums.
 
+
+  # ===========================================
+  # Helm chart
+  # ===========================================
+  # As with docker-image, the tag Create Release makes never triggers
+  # helm-publish.yml, so a dispatched release calls it here. A pushed tag triggers
+  # it directly, so this job is skipped on push. It runs after the release because
+  # `helm install` picks the newest stable chart: a release that failed must not
+  # leave one behind. For the same reason an unsigned test build gets a chart only
+  # when its version is a prerelease, which Helm does not pick by default.
+  helm-chart:
+    name: Helm chart
+    needs: release
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      (inputs.macos_signing || contains(inputs.version, '-'))
+    # The called workflow cannot ask for more than this job grants.
+    permissions:
+      contents: write
+      packages: write
+      pages: write
+    uses: ./.github/workflows/helm-publish.yml
+    with:
+      tag: v${{ inputs.version }}
