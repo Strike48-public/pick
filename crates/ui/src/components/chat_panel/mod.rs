@@ -1402,20 +1402,26 @@ pub fn ChatPanel(props: ChatPanelProps) -> Element {
                 capture_agent::START_LIMIT,
             );
         };
-        capture_agent::use_capture_chat(stage, panel, start, move |agent| {
+        capture_agent::use_capture_chat(stage, panel, start, move |chat| {
             if let Some(mut out) = props.selected_agent_out {
-                out.set(Some(agent.id.clone()));
+                out.set(Some(chat.agent.id.clone()));
             }
             messages.set(Vec::new());
             pending_validator_apply.set(None);
             show_history.set(false);
-            error_msg.set(None);
+            error_msg.set(chat.unconfirmed.clone());
             chat_notice.set(None);
             turn_stopped.set(false);
             turn_seq.with_mut(|n| *n = n.wrapping_add(1));
             user_scrolled_up.set(false);
-            agent_thinking.set(true);
-            agent_status_text.set("Reading the capture...".to_string());
+            let confirmed = chat.unconfirmed.is_none();
+            agent_thinking.set(confirmed);
+            let status = if confirmed {
+                "Reading the capture..."
+            } else {
+                ""
+            };
+            agent_status_text.set(status.to_string());
             notify_conversations_changed(refresh_convos);
         });
     }

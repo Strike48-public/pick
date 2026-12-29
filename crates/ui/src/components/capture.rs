@@ -30,6 +30,8 @@ const PREPARING: &str =
 const WAITING: &str = "Waiting for the chat to start the analysis. It opens by itself.";
 const SENDING: &str = "Starting the analysis...";
 const STARTED: &str = "The analysis has started in a new chat.";
+const UNCONFIRMED: &str = "Pick could not confirm that the analysis started, but it may be \
+    running. Check the new chat before you add the capture again.";
 
 /// A capture that the user agreed to have analyzed.
 #[derive(Clone, Debug, PartialEq)]
@@ -56,11 +58,14 @@ impl CaptureRequest {
     }
 }
 
-/// A capture chat whose first message was sent.
+/// A capture chat whose first message went out.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CaptureChat {
     pub agent: AgentInfo,
     pub conversation_id: String,
+    /// Why it is not known whether the message arrived. The agent may be reading
+    /// the capture all the same, so this is not a failed start.
+    pub unconfirmed: Option<String>,
 }
 
 /// How far adding a capture has come.
@@ -79,8 +84,9 @@ pub enum CaptureStage {
     /// The first message is on its way. The agent may already be reading the
     /// copy, so it can no longer be cancelled.
     Sending(CaptureRequest),
-    /// The first message was sent. It waits here for the chat page to show it.
+    /// The first message went out. It waits here for the chat page to show it.
     Started(CaptureChat),
+    /// Nothing was sent.
     Failed(String),
 }
 
@@ -324,9 +330,9 @@ pub fn CaptureDialog(
         CaptureStage::Sending(_) => rsx! {
             div { class: "capture-progress", role: "status", "{SENDING}" }
         },
-        CaptureStage::Started(_) => rsx! {
+        CaptureStage::Started(chat) => rsx! {
             div { class: "capture-progress", role: "status",
-                span { "{STARTED}" }
+                span { if chat.unconfirmed.is_some() { "{UNCONFIRMED}" } else { "{STARTED}" } }
                 // Easy mode has no page that shows this chat.
                 Button {
                     variant: ButtonVariant::Outline,

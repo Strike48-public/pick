@@ -399,6 +399,7 @@ fn started() -> CaptureStage {
             greeting: None,
         },
         conversation_id: "conversation".to_string(),
+        unconfirmed: None,
     })
 }
 
@@ -408,6 +409,21 @@ fn a_started_chat_can_be_opened_from_another_page() {
     assert!(dialog.html().contains(STARTED), "{}", dialog.html());
     dialog.click(0);
     assert_eq!(dialog.agreed.borrow().len(), 1);
+}
+
+#[test]
+fn a_start_that_was_not_confirmed_is_not_called_a_failure() {
+    let CaptureStage::Started(chat) = started() else {
+        unreachable!()
+    };
+    let dialog = Dialog::new(CaptureStage::Started(CaptureChat {
+        unconfirmed: Some("no answer".to_string()),
+        ..chat
+    }));
+    let html = dialog.html();
+    assert!(html.contains("may be running"), "{html}");
+    assert!(!html.contains("not analyzed"), "{html}");
+    assert!(!html.contains(STARTED), "{html}");
 }
 
 #[test]

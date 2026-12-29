@@ -14,8 +14,9 @@ use pentest_core::matrix::{AgentInfo, ChatClient, CreateAgentInput, UpdateAgentI
 use super::assistant_setup_failure_message;
 use crate::components::capture::{check_copy, give_up, CaptureChat, CaptureRequest, CaptureStage};
 
-/// How long starting the chat may take. The requests have no limit of their own,
-/// and a start that never ends would block the chat and the next capture.
+/// How long setting up the chat may take, and then sending its first message. The
+/// requests have no limit of their own, and a start that never ends would block
+/// the chat and the next capture.
 pub(super) const START_LIMIT: Duration = Duration::from_secs(120);
 
 const CAPTURE_AGENT_SUFFIX: &str = "-capture";
@@ -119,13 +120,13 @@ pub(super) struct PanelSignals {
 
 /// Call `start` for an agreed capture, and switch the panel to its chat once it
 /// has started. Both wait until the panel has loaded its own agent, which would
-/// otherwise replace the capture agent. A prompt that was queued meanwhile was
-/// meant for the agent selected now, so it is sent before the switch.
+/// otherwise replace the capture agent. A queued prompt is meant for the agent
+/// selected now, so it always goes first.
 pub(super) fn use_capture_chat(
     mut stage: Signal<CaptureStage>,
     panel: PanelSignals,
     start: impl Fn(CaptureRequest) + 'static,
-    mut on_shown: impl FnMut(&AgentInfo) + 'static,
+    mut on_shown: impl FnMut(&CaptureChat) + 'static,
 ) {
     let PanelSignals {
         mut selected_agent,
@@ -143,19 +144,24 @@ pub(super) fn use_capture_chat(
             capture_starting.set(starting);
             is_sending.set(starting);
         }
-        if selected_agent.read().is_none() || is_sending() {
+        let prompt_queued = send_mailbox.is_some_and(|mailbox| mailbox.read().is_some());
+        if selected_agent.read().is_none() || is_sending() || prompt_queued {
             return;
         }
         match now {
-            CaptureStage::Agreed(capture) => start(capture),
+            CaptureStage::Agreed(capture) => {
+                // Now, not when this effect runs again: a prompt could slip in.
+                capture_starting.set(true);
+                is_sending.set(true);
+                start(capture);
+            }
             CaptureStage::Started(chat) => {
-                if send_mailbox.is_some_and(|mailbox| mailbox.read().is_some()) {
-                    return;
-                }
                 stage.set(CaptureStage::Idle);
+                on_shown(&chat);
                 let CaptureChat {
                     agent,
                     conversation_id: chat_id,
+                    ..
                 } = chat;
                 {
                     // Keep the current conversation for when the user switches back.
@@ -171,7 +177,6 @@ pub(super) fn use_capture_chat(
                 if !agents.peek().iter().any(|known| known.id == agent.id) {
                     agents.write().push(agent.clone());
                 }
-                on_shown(&agent);
                 selected_agent.set(Some(agent));
                 // The subscription loads the first message and streams the reply.
                 conversation_id.set(Some(chat_id));
@@ -205,17 +210,16 @@ pub(super) fn begin_capture_chat<C: ChatClient + 'static>(
             }
             wanted
         };
-        let start = start_capture_chat(
+        let started = start_capture_chat(
             &*client,
             &tenant_id,
             &connector_name,
             &capture,
             still_wanted,
             begin_send,
-        );
-        let started = tokio::time::timeout(limit, start)
-            .await
-            .unwrap_or_else(|_| Err("Strike48 did not answer in time.".to_string()));
+            limit,
+        )
+        .await;
         // Cancelled or disconnected, which already removed the copy.
         if !still_wanted() && *stage.peek() != sending {
             return;
@@ -234,7 +238,9 @@ pub(super) fn begin_capture_chat<C: ChatClient + 'static>(
 /// Open a new conversation with the capture agent and ask it to analyze
 /// `capture`. Returns `None`, with nothing sent, when `still_wanted` or
 /// `begin_send` says that the user cancelled or disconnected in the meantime.
-/// `begin_send` is asked right before the message goes out.
+/// `begin_send` is asked right before the message goes out, and an error always
+/// means that nothing was sent. After that a missing answer proves nothing, so
+/// the chat is returned as unconfirmed.
 async fn start_capture_chat(
     client: &impl ChatClient,
     tenant_id: &str,
@@ -242,29 +248,49 @@ async fn start_capture_chat(
     capture: &CaptureRequest,
     still_wanted: impl Fn() -> bool,
     begin_send: impl FnOnce() -> bool,
+    limit: Duration,
 ) -> Result<Option<CaptureChat>, String> {
-    let agent = ensure_capture_agent(client, tenant_id, connector_name)
+    let set_up = async {
+        let agent = ensure_capture_agent(client, tenant_id, connector_name)
+            .await
+            .map_err(|error| assistant_setup_failure_message(&error.to_string()))?;
+        if !still_wanted() {
+            return Ok(None);
+        }
+        let title = format!("Capture {}", capture.file_name());
+        client
+            .create_conversation(Some(&title))
+            .await
+            .map(|conversation_id| Some((agent, conversation_id)))
+            .map_err(|error| format!("Pick could not open a chat for the capture: {error}."))
+    };
+    let set_up = tokio::time::timeout(limit, set_up)
         .await
-        .map_err(|error| assistant_setup_failure_message(&error.to_string()))?;
-    if !still_wanted() {
+        .unwrap_or_else(|_| Err("Strike48 did not answer in time.".to_string()))?;
+    let Some((agent, conversation_id)) = set_up else {
         return Ok(None);
-    }
-    let title = format!("Capture {}", capture.file_name());
-    let conversation_id = client
-        .create_conversation(Some(&title))
-        .await
-        .map_err(|error| format!("Pick could not open a chat for the capture: {error}."))?;
+    };
+    check_copy(capture)?;
     if !begin_send() {
         return Ok(None);
     }
-    check_copy(capture)?;
-    client
-        .send_message(&conversation_id, &agent.id, &capture_prompt(&capture.file))
-        .await
-        .map_err(|error| format!("Pick could not send the first message: {error}."))?;
+    let prompt = capture_prompt(&capture.file);
+    let send = client.send_message(&conversation_id, &agent.id, &prompt);
+    let problem = match tokio::time::timeout(limit, send).await {
+        Ok(Ok(_)) => None,
+        Ok(Err(error)) => Some(error.to_string()),
+        Err(_) => Some("no answer in time".to_string()),
+    };
     Ok(Some(CaptureChat {
         agent,
         conversation_id,
+        unconfirmed: problem.map(|problem| {
+            format!(
+                "Pick could not confirm that the first message arrived ({problem}). The agent \
+                 may be reading the capture already. If no analysis appears in this chat, add the \
+                 capture again."
+            )
+        }),
     }))
 }
 

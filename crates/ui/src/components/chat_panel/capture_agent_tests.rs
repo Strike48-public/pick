@@ -218,6 +218,7 @@ async fn start(
         capture,
         &still_wanted,
         &still_wanted,
+        START_LIMIT,
     )
     .await
 }
@@ -230,6 +231,7 @@ async fn an_agreed_capture_goes_to_the_capture_agent_in_a_new_chat() {
     let chat = start(&client, &capture, || true).await.unwrap().unwrap();
     assert_eq!(chat.agent.id, "new");
     assert_eq!(chat.conversation_id, "conversation");
+    assert_eq!(chat.unconfirmed, None);
     assert_eq!(
         *client.conversations.lock().unwrap(),
         ["Capture office.pcap"]
@@ -269,13 +271,6 @@ async fn a_capture_chat_that_cannot_start_says_why_and_sends_nothing() {
     assert!(refused.conversations.lock().unwrap().is_empty());
     assert!(refused.sent.lock().unwrap().is_empty());
 
-    let refused = FakeClient {
-        send_fails: true,
-        ..Default::default()
-    };
-    let problem = start(&refused, &capture, || true).await.err().unwrap();
-    assert!(problem.contains("send refused"), "{problem}");
-
     std::fs::remove_file(&capture.path).unwrap();
     let client = FakeClient::default();
     assert!(start(&client, &capture, || true).await.is_err());
@@ -293,6 +288,8 @@ struct StartHarnessProps {
     loaded: Option<AgentInfo>,
     stage: std::rc::Rc<std::cell::Cell<Option<(Signal<CaptureStage>, Signal<bool>)>>>,
     panel: std::rc::Rc<std::cell::Cell<Option<PanelSignals>>>,
+    /// The chats the panel was switched to.
+    shown: std::rc::Rc<std::cell::RefCell<Vec<CaptureChat>>>,
 }
 
 impl PartialEq for StartHarnessProps {
@@ -332,7 +329,9 @@ fn ChatPage(
         send_mailbox: Some(mailbox),
     };
     start.panel.set(Some(panel));
+    let shown = start.shown.clone();
     let begin = move |capture| {
+        assert!(*panel.is_sending.peek(), "a prompt could slip in");
         let client = start.client.clone();
         begin_capture_chat(
             client,
@@ -343,7 +342,9 @@ fn ChatPage(
             start.limit,
         );
     };
-    use_capture_chat(stage, panel, begin, |_| {});
+    use_capture_chat(stage, panel, begin, move |chat| {
+        shown.borrow_mut().push(chat.clone())
+    });
     rsx! {}
 }
 
@@ -370,6 +371,7 @@ impl Start {
             loaded,
             stage: Default::default(),
             panel: Default::default(),
+            shown: Default::default(),
         };
         let mut dom = VirtualDom::new_with_props(App, props.clone());
         dom.rebuild_in_place();
@@ -511,6 +513,30 @@ async fn a_prompt_queued_during_the_start_does_not_go_to_the_capture_agent() {
 }
 
 #[tokio::test]
+async fn a_prompt_that_was_queued_first_is_sent_before_the_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let capture = capture(&dir);
+    let client = Arc::new(FakeClient::default());
+    let mut start = Start::with(&client, &capture, None, START_LIMIT);
+    start
+        .change(|_, mut panel| {
+            panel
+                .send_mailbox
+                .unwrap()
+                .set(Some("Scan my network".to_string()));
+            panel.selected_agent.set(Some(agent("default")));
+        })
+        .await;
+    assert_eq!(start.run().await, CaptureStage::Agreed(capture));
+    assert!(client.created.lock().unwrap().is_empty());
+
+    start
+        .change(|_, panel| panel.send_mailbox.unwrap().set(None))
+        .await;
+    assert_eq!(start.selected(), at("new", "conversation"));
+}
+
+#[tokio::test]
 async fn leaving_the_page_while_the_message_is_sent_neither_loses_nor_repeats_it() {
     let dir = tempfile::tempdir().unwrap();
     let capture = capture(&dir);
@@ -540,14 +566,15 @@ async fn a_failed_start_removes_the_copy_and_says_so() {
     let dir = tempfile::tempdir().unwrap();
     let capture = capture(&dir);
     let client = Arc::new(FakeClient {
-        send_fails: true,
+        existing: Some(agent("old")),
+        update_fails: true,
         ..Default::default()
     });
     let mut start = Start::new(&client, &capture);
     let CaptureStage::Failed(message) = start.run().await else {
         panic!("the failure was not shown");
     };
-    assert!(message.contains("send refused"), "{message}");
+    assert!(message.contains("update refused"), "{message}");
     assert!(!capture.path.exists());
     assert_eq!(start.selected(), at("default", "earlier"));
     assert!(!start.is_sending());
@@ -558,13 +585,44 @@ async fn a_start_without_an_answer_ends() {
     let dir = tempfile::tempdir().unwrap();
     let capture = capture(&dir);
     let limit = Duration::from_millis(200);
-    let mut start = Start::with(&slow_client(), &capture, Some(agent("default")), limit);
-    assert_eq!(start.run().await, CaptureStage::Sending(capture.clone()));
+    let client = Arc::new(FakeClient {
+        late_failure: Mutex::new(Some(Arc::new(tokio::sync::Semaphore::new(0)))),
+        ..Default::default()
+    });
+    let mut start = Start::with(&client, &capture, Some(agent("default")), limit);
+    assert_eq!(start.run().await, CaptureStage::Starting(capture.clone()));
     let CaptureStage::Failed(message) = start.run_for(limit * 2).await else {
         panic!("the start did not end");
     };
     assert!(message.contains("did not answer in time"), "{message}");
+    assert!(client.sent.lock().unwrap().is_empty());
     assert!(!capture.path.exists());
+}
+
+#[tokio::test]
+async fn a_message_without_an_answer_opens_the_chat_and_keeps_the_copy() {
+    let refusing = Arc::new(FakeClient {
+        send_fails: true,
+        ..Default::default()
+    });
+    for (client, reason) in [
+        (refusing, "send refused"),
+        // The server has this message, so the agent is reading the capture.
+        (slow_client(), "no answer in time"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let capture = capture(&dir);
+        let limit = Duration::from_millis(200);
+        let mut start = Start::with(&client, &capture, Some(agent("default")), limit);
+        assert_eq!(start.run_for(limit * 2).await, CaptureStage::Idle);
+        assert_eq!(start.selected(), at("new", "conversation"));
+        assert!(!start.is_sending());
+        assert!(capture.path.exists());
+        let shown = start.props.shown.borrow();
+        let message = shown[0].unconfirmed.as_deref().unwrap();
+        assert!(message.contains(reason), "{message}");
+        assert!(message.contains("may be reading"), "{message}");
+    }
 }
 
 #[tokio::test]
