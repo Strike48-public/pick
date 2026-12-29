@@ -123,5 +123,31 @@ check "a gh-pages push that cannot work is an error" fails pages
 rm "$work/pick-ours.tgz"
 check "a missing chart is an error" fails oci 0
 
+# setup_chart: a chart directory with the placeholder version from main.
+setup_chart() {
+    rm -rf "$work/chart"
+    mkdir "$work/chart"
+    printf 'apiVersion: v2\nname: pick\nversion: 0.2.0\nappVersion: "0.2.0"\n' >"$work/chart/Chart.yaml"
+}
+stamp() { "$PUBLISH" stamp "$1" "$work/chart" 2>/dev/null; }
+chart_is() {
+    [[ "$(cat "$work/chart/Chart.yaml")" == $'apiVersion: v2\nname: pick\nversion: '"$1"$'\nappVersion: "'"$1"'"' ]]
+}
+
+setup_chart
+check "a stable tag is accepted" stamp v0.1.15
+check "a stable tag sets both versions and nothing else" chart_is 0.1.15
+check "a prerelease tag is accepted" stamp v0.1.16-rc.1
+check "a prerelease tag sets both versions" chart_is 0.1.16-rc.1
+check "stamping leaves only Chart.yaml" test "$(ls "$work/chart")" = Chart.yaml
+
+setup_chart
+for tag in '' main 0.1.15 v0.1 'x v0.1.15' 'v0.1.15/e;s/x' $'v0.1.15\nname: other' 'v0.1.15 '; do
+    check "the tag '$tag' is refused" fails stamp "$tag"
+done
+check "a refused tag leaves the chart alone" chart_is 0.2.0
+rm "$work/chart/Chart.yaml"
+check "a missing Chart.yaml is an error" fails stamp v0.1.15
+
 printf '%d passed, %d failed\n' "$pass" "$fail"
 ((fail == 0))
