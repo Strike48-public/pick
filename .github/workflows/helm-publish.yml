@@ -25,7 +25,7 @@ permissions:
 # Each tag gets its own group: a group keeps only its newest waiting run, and one
 # release must not drop another. scripts/publish-helm-chart.sh handles the overlap.
 concurrency:
-  group: helm-publish-${{ inputs.tag || github.ref }}
+  group: helm-publish-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 env:

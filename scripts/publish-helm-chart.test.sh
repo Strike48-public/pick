@@ -142,7 +142,7 @@ check "a prerelease tag sets both versions" chart_is 0.1.16-rc.1
 check "stamping leaves only Chart.yaml" test "$(ls "$work/chart")" = Chart.yaml
 
 setup_chart
-for tag in '' main 0.1.15 v0.1 'v0.1.15/e;s/x' $'v0.1.15\nname: other' 'v0.1.15 '; do
+for tag in '' main 0.1.15 v0.1 'x v0.1.15' 'v0.1.15/e;s/x' $'v0.1.15\nname: other' 'v0.1.15 '; do
     check "the tag '$tag' is refused" fails stamp "$tag"
 done
 check "a refused tag leaves the chart alone" chart_is 0.2.0
