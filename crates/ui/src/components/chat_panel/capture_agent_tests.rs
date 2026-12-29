@@ -203,7 +203,10 @@ async fn an_agent_that_cannot_be_reset_is_not_used() {
 fn capture(dir: &tempfile::TempDir) -> CaptureRequest {
     let path = dir.path().join("office.pcap");
     std::fs::write(&path, "packets").unwrap();
-    CaptureRequest::new("captures/imported/office.pcap".to_string(), path)
+    CaptureRequest {
+        file: "captures/imported/office.pcap".to_string(),
+        path,
+    }
 }
 
 async fn start(
@@ -642,7 +645,7 @@ async fn a_start_that_was_withdrawn_changes_nothing_when_it_ends() {
 }
 
 #[tokio::test]
-async fn a_cancelled_start_leaves_the_same_file_added_again_alone() {
+async fn a_cancelled_start_leaves_the_next_capture_alone() {
     let dir = tempfile::tempdir().unwrap();
     let first = capture(&dir);
     let late = Arc::new(tokio::sync::Semaphore::new(0));
@@ -653,13 +656,16 @@ async fn a_cancelled_start_leaves_the_same_file_added_again_alone() {
     });
     let mut start = Start::new(&client, &first);
     assert_eq!(start.run().await, CaptureStage::Starting(first.clone()));
-    // Cancel, which frees the name, and add the file again.
+    // Cancel, and add the file again.
     std::fs::remove_file(&first.path).unwrap();
     start
         .change(|mut stage, _| stage.set(CaptureStage::Idle))
         .await;
-    let second = capture(&dir);
-    assert_eq!(second.path, first.path);
+    let second = CaptureRequest {
+        file: "captures/imported/office-2.pcap".to_string(),
+        path: dir.path().join("office-2.pcap"),
+    };
+    std::fs::write(&second.path, b"capture").unwrap();
     let agreed = CaptureStage::Agreed(second.clone());
     start.change(|mut stage, _| stage.set(agreed)).await;
     let sending = CaptureStage::Sending(second.clone());

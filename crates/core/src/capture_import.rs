@@ -41,8 +41,10 @@ pub enum ImportError {
 /// Copy a capture into [`IMPORT_DIR`] and return its path relative to the
 /// workspace.
 ///
-/// `name` is only used to pick a recognizable file name. The content decides
-/// whether the file is a capture. A failed import leaves no file behind. This
+/// `name` only makes the file name recognizable. A random part follows it: the
+/// agent that reads captures can reach every Pick in the tenant, and must not
+/// find another capture under the same path there. The content decides whether
+/// the file is a capture. A failed import leaves no file behind. This
 /// blocks while it copies.
 pub fn import_capture(
     source: impl Read,
@@ -66,7 +68,7 @@ fn import_with_limit(
     let extension = capture_extension(&header).ok_or(ImportError::NotACapture)?;
 
     let dir = import_dir(workspace)?;
-    let (mut file, file_name) = create_unused(&dir, &safe_stem(name), extension)?;
+    let (mut file, file_name) = create_unused(&dir, &safe_stem(name), extension, random_part)?;
 
     // One byte past the limit is enough to see that the file is too large.
     let mut content = header.as_slice().chain(source).take(limit + 1);
@@ -183,24 +185,30 @@ fn is_windows_device(stem: &str) -> bool {
     matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") || numbered("COM") || numbered("LPT")
 }
 
-/// Create `<stem>.<extension>`, or the first free `<stem>-<n>.<extension>`.
-/// Never opens a file that exists, also when two imports run at once.
-fn create_unused(dir: &Path, stem: &str, extension: &str) -> io::Result<(File, String)> {
+fn random_part() -> String {
+    let mut random = uuid::Uuid::new_v4().simple().to_string();
+    random.truncate(8);
+    random
+}
+
+/// Create `<stem>-<random>.<extension>`. Never opens a file that exists.
+fn create_unused(
+    dir: &Path,
+    stem: &str,
+    extension: &str,
+    mut random: impl FnMut() -> String,
+) -> io::Result<(File, String)> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     // Traffic can hold passwords: keep other local users out.
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
 
-    let mut name = format!("{stem}.{extension}");
-    let mut n = 2;
     loop {
+        let name = format!("{stem}-{}.{extension}", random());
         match options.open(dir.join(&name)) {
             Ok(file) => return Ok((file, name)),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                name = format!("{stem}-{n}.{extension}");
-                n += 1;
-            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error),
         }
     }
@@ -272,25 +280,33 @@ mod tests {
     fn an_import_keeps_the_content_and_gets_the_right_extension() {
         let ws = workspace();
         let content = file(&PCAP, 5000);
-        for (name, expected) in [
-            ("trace", "captures/imported/trace.pcap"),
-            ("other.CAP", "captures/imported/other.pcap"),
-        ] {
+        for (name, stem) in [("trace", "trace"), ("other.CAP", "other")] {
             let path = import_capture(content.as_slice(), name, ws.path()).unwrap();
-            assert_eq!(path, expected);
+            let start = format!("captures/imported/{stem}-");
+            assert!(path.starts_with(&start), "{path}");
+            assert!(path.ends_with(".pcap"), "{path}");
             assert_eq!(std::fs::read(ws.path().join(path)).unwrap(), content);
         }
     }
 
     #[test]
-    fn a_second_import_of_the_same_name_keeps_both_files() {
+    fn captures_of_the_same_name_get_different_paths_on_every_pick() {
+        let (one, other) = (workspace(), workspace());
+        let content = file(&PCAP, 30);
+        let import = |ws: &Path| import_capture(content.as_slice(), "t.pcap", ws).unwrap();
+        let first = import(one.path());
+        assert_ne!(import(other.path()), first);
+        assert_ne!(import(one.path()), first);
+    }
+
+    #[test]
+    fn a_name_that_is_taken_is_not_overwritten() {
         let ws = workspace();
-        let (first, second) = (file(&PCAP, 30), file(&PCAP, 40));
-        let a = import_capture(first.as_slice(), "t.pcap", ws.path()).unwrap();
-        let b = import_capture(second.as_slice(), "t.pcap", ws.path()).unwrap();
-        assert_eq!(b, "captures/imported/t-2.pcap");
-        assert_eq!(std::fs::read(ws.path().join(a)).unwrap(), first);
-        assert_eq!(std::fs::read(ws.path().join(b)).unwrap(), second);
+        std::fs::write(ws.path().join("t-a.pcap"), b"first").unwrap();
+        let mut random = ["a", "b"].into_iter().map(String::from);
+        let (_, name) = create_unused(ws.path(), "t", "pcap", || random.next().unwrap()).unwrap();
+        assert_eq!(name, "t-b.pcap");
+        assert_eq!(std::fs::read(ws.path().join("t-a.pcap")).unwrap(), b"first");
     }
 
     #[test]
@@ -325,7 +341,7 @@ mod tests {
         assert!(imported(ws.path()).is_empty());
 
         import(1000).unwrap();
-        assert_eq!(imported(ws.path()), ["t.pcap"]);
+        assert_eq!(imported(ws.path()).len(), 1);
     }
 
     #[test]

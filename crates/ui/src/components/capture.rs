@@ -7,7 +7,6 @@
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use dioxus::html::HasFileData;
 use dioxus::prelude::*;
@@ -40,19 +39,10 @@ pub struct CaptureRequest {
     pub file: String,
     /// Where the copy is on this machine.
     pub path: PathBuf,
-    /// Tells it apart from an earlier capture whose file name was free again.
-    added: u64,
 }
 
 impl CaptureRequest {
-    pub(super) fn new(file: String, path: PathBuf) -> Self {
-        static ADDED: AtomicU64 = AtomicU64::new(0);
-        let added = ADDED.fetch_add(1, Ordering::Relaxed);
-        Self { file, path, added }
-    }
-
-    /// The name of the copy. It differs from the original when a capture of
-    /// that name was already there.
+    /// The name of the copy: the original name and a random part.
     pub fn file_name(&self) -> String {
         file_name(&self.path)
     }
@@ -73,11 +63,13 @@ pub struct CaptureChat {
 pub enum CaptureStage {
     #[default]
     Idle,
-    /// Work is running. The text says what.
-    Working(&'static str),
+    /// The file is being checked and copied.
+    Copying,
     /// The copy is in the workspace and the user has not agreed yet.
     Confirm(CaptureRequest),
-    /// The user agreed. It waits here for the chat page.
+    /// The user agreed, and `tshark` is being located or installed.
+    Preparing(CaptureRequest),
+    /// `tshark` is ready. It waits here for the chat page.
     Agreed(CaptureRequest),
     /// The chat is being set up. Nothing has been sent, so it can be cancelled.
     Starting(CaptureRequest),
@@ -108,7 +100,7 @@ pub fn add_capture(
             return;
         }
     };
-    stage.set(CaptureStage::Working(COPYING));
+    stage.set(CaptureStage::Copying);
     spawn(async move {
         let sandbox = pentest_platform::is_sandbox_enabled();
         let connected = || *status.peek() == ConnectorStatus::Registered;
@@ -178,7 +170,7 @@ fn copy_into(source: &Path, workspace: &Path) -> Result<CaptureRequest, String> 
         .map_err(|error| format!("Pick could not open \"{name}\": {error}"))?;
     let file = import_capture(reader, &name, workspace).map_err(|error| error.to_string())?;
     let path = workspace.join(&file);
-    Ok(CaptureRequest::new(file, path))
+    Ok(CaptureRequest { file, path })
 }
 
 fn file_name(path: &Path) -> String {
@@ -211,6 +203,26 @@ async fn make_ready(
     Err(give_up(&capture, problem))
 }
 
+/// Go on to the chat, unless the capture was withdrawn while `tshark` was
+/// installed. Someone else may have signed in by then.
+fn finish_preparing(
+    mut stage: Signal<CaptureStage>,
+    capture: CaptureRequest,
+    ready: Result<CaptureRequest, String>,
+    open_chat: impl FnOnce(),
+) {
+    if *stage.peek() != CaptureStage::Preparing(capture) {
+        return;
+    }
+    match ready {
+        Ok(capture) => {
+            stage.set(CaptureStage::Agreed(capture));
+            open_chat();
+        }
+        Err(message) => stage.set(CaptureStage::Failed(message)),
+    }
+}
+
 pub(super) fn check_copy(capture: &CaptureRequest) -> Result<(), String> {
     if capture.path.is_file() {
         Ok(())
@@ -241,7 +253,7 @@ fn remove_copy(capture: &CaptureRequest) -> Result<(), String> {
     match removed {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(format!(
             "Pick could not remove its copy, {}: {error}. Delete it yourself if you do not \
-             want it there until you disconnect.",
+             want it there.",
             capture.path.display()
         )),
         _ => Ok(()),
@@ -263,16 +275,19 @@ async fn locate_tshark() -> Result<(), String> {
 pub fn CaptureDialog(
     stage: Signal<CaptureStage>,
     status: Signal<ConnectorStatus>,
+    /// The chat sign-in expired. The connection itself can still be up.
+    session_expired: ReadSignal<bool>,
     open_chat: EventHandler<()>,
 ) -> Element {
-    let mut withdraw = move |disconnected: bool| {
+    let mut withdraw = move |signed_out: bool| {
         let now = stage.peek().clone();
         let capture = match now {
             CaptureStage::Confirm(capture)
+            | CaptureStage::Preparing(capture)
             | CaptureStage::Agreed(capture)
             | CaptureStage::Starting(capture) => capture,
-            CaptureStage::Sending(capture) if disconnected => capture,
-            CaptureStage::Started(_) if disconnected => {
+            CaptureStage::Sending(capture) if signed_out => capture,
+            CaptureStage::Started(_) if signed_out => {
                 stage.set(CaptureStage::Idle);
                 return;
             }
@@ -286,10 +301,11 @@ pub fn CaptureDialog(
     let cancel = move |_| withdraw(false);
     // Signing out must not leave a capture or its chat for whoever signs in next.
     use_effect(move || {
-        if matches!(
+        let disconnected = matches!(
             *status.read(),
             ConnectorStatus::Disconnected | ConnectorStatus::Error(_)
-        ) {
+        );
+        if disconnected || session_expired() {
             withdraw(true);
         }
     });
@@ -297,24 +313,22 @@ pub fn CaptureDialog(
         let CaptureStage::Confirm(capture) = stage.peek().clone() else {
             return;
         };
-        stage.set(CaptureStage::Working(PREPARING));
+        stage.set(CaptureStage::Preparing(capture.clone()));
         spawn(async move {
             let sandbox = pentest_platform::is_sandbox_enabled();
             let connected = || *status.peek() == ConnectorStatus::Registered;
-            match make_ready(capture, sandbox, locate_tshark(), connected).await {
-                Ok(capture) => {
-                    stage.set(CaptureStage::Agreed(capture));
-                    open_chat.call(());
-                }
-                Err(message) => stage.set(CaptureStage::Failed(message)),
-            }
+            let ready = make_ready(capture.clone(), sandbox, locate_tshark(), connected).await;
+            finish_preparing(stage, capture, ready, || open_chat.call(()));
         });
     };
 
     let content = match stage() {
         CaptureStage::Idle => return rsx! {},
-        CaptureStage::Working(text) => rsx! {
-            div { class: "capture-progress", role: "status", "{text}" }
+        CaptureStage::Copying => rsx! {
+            div { class: "capture-progress", role: "status", "{COPYING}" }
+        },
+        CaptureStage::Preparing(_) => rsx! {
+            div { class: "capture-progress", role: "status", "{PREPARING}" }
         },
         CaptureStage::Agreed(_) | CaptureStage::Starting(_) => rsx! {
             div { class: "capture-progress", role: "status",
@@ -372,7 +386,8 @@ pub fn CaptureDialog(
                         }
                         li {
                             "Pick removes its copy when you disconnect or sign out. If you just "
-                            "close Pick, it removes the copy the next time it starts."
+                            "close Pick, it removes the copy the next time it starts while no other "
+                            "Pick is running."
                         }
                     }
                     p { class: "alert-dialog-description capture-path", "Copied to {capture.file}" }

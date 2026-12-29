@@ -8,6 +8,13 @@ fn capture_file(dir: &Path, name: &str) -> PathBuf {
     path
 }
 
+fn request(file: &str, path: impl Into<PathBuf>) -> CaptureRequest {
+    CaptureRequest {
+        file: file.to_string(),
+        path: path.into(),
+    }
+}
+
 fn imports(workspace: &Path) -> usize {
     std::fs::read_dir(workspace.join("captures/imported")).map_or(0, |entries| entries.count())
 }
@@ -69,14 +76,15 @@ async fn import_copies_the_capture_and_keeps_the_original() {
     )
     .await
     .unwrap();
-    assert_eq!(capture.file, "captures/imported/office.pcap");
+    assert!(capture.file.starts_with("captures/imported/office-"));
+    assert_eq!(capture.path, workspace.path().join(&capture.file));
     assert_eq!(std::fs::read(&capture.path).unwrap(), PCAP);
     assert_eq!(std::fs::read(&source).unwrap(), PCAP);
 
     let again = import(source, workspace.path().into(), false, found(), || true)
         .await
         .unwrap();
-    assert_eq!(again.file_name(), "office-2.pcap");
+    assert_ne!(again, capture);
 }
 
 #[tokio::test]
@@ -174,7 +182,7 @@ async fn import_reports_a_failed_copy() {
 
 #[test]
 fn a_copied_capture_waits_for_the_user_to_agree() {
-    let capture = CaptureRequest::new("office.pcap".into(), "/workspace/office.pcap".into());
+    let capture = request("office.pcap", "/workspace/office.pcap");
     let asked = CaptureStage::Confirm(capture.clone());
     assert_eq!(after_import(Ok(capture)), asked);
     let failed = CaptureStage::Failed("disk is full".to_string());
@@ -183,7 +191,7 @@ fn a_copied_capture_waits_for_the_user_to_agree() {
 
 fn copied(workspace: &Path) -> CaptureRequest {
     let path = capture_file(workspace, "copy.pcap");
-    CaptureRequest::new("copy.pcap".to_string(), path)
+    request("copy.pcap", path)
 }
 
 #[tokio::test]
@@ -229,7 +237,7 @@ fn a_folder_that_became_a_link_keeps_its_files() {
     std::fs::create_dir(workspace.path().join("captures")).unwrap();
     let folder = workspace.path().join(IMPORT_DIR);
     std::os::unix::fs::symlink(elsewhere.path(), &folder).unwrap();
-    let capture = CaptureRequest::new("office.pcap".into(), folder.join("office.pcap"));
+    let capture = request("office.pcap", folder.join("office.pcap"));
     let problem = remove_copy(&capture).unwrap_err();
     assert!(problem.contains("replaced by a link"), "{problem}");
     assert!(not_the_copy.exists());
@@ -270,8 +278,10 @@ type Seen<T> = Rc<RefCell<Vec<T>>>;
 struct DialogHarnessProps {
     start: CaptureStage,
     agreed: Seen<()>,
-    signals: Seen<(Signal<CaptureStage>, Signal<ConnectorStatus>)>,
+    signals: Seen<DialogSignals>,
 }
+
+type DialogSignals = (Signal<CaptureStage>, Signal<ConnectorStatus>, Signal<bool>);
 
 impl PartialEq for DialogHarnessProps {
     fn eq(&self, _: &Self) -> bool {
@@ -283,12 +293,17 @@ impl PartialEq for DialogHarnessProps {
 fn DialogHarness(props: DialogHarnessProps) -> Element {
     let stage = use_signal(|| props.start.clone());
     let status = use_signal(|| ConnectorStatus::Registered);
-    use_hook(|| props.signals.borrow_mut().push((stage, status)));
+    let session_expired = use_signal(|| false);
+    use_hook(|| {
+        let signals = (stage, status, session_expired);
+        props.signals.borrow_mut().push(signals)
+    });
     let agreed = props.agreed.clone();
     rsx! {
         CaptureDialog {
             stage,
             status,
+            session_expired,
             open_chat: move |_| agreed.borrow_mut().push(()),
         }
     }
@@ -304,12 +319,13 @@ struct Dialog {
     agreed: Seen<()>,
     stage: Signal<CaptureStage>,
     status: Signal<ConnectorStatus>,
+    session_expired: Signal<bool>,
 }
 
 impl Dialog {
     fn new(start: CaptureStage) -> Self {
         let agreed = Seen::default();
-        let signals: Seen<(Signal<CaptureStage>, Signal<ConnectorStatus>)> = Seen::default();
+        let signals: Seen<DialogSignals> = Seen::default();
         let mut dom = VirtualDom::new_with_props(
             DialogHarness,
             DialogHarnessProps {
@@ -319,13 +335,14 @@ impl Dialog {
             },
         );
         let buttons = listeners(&dom.rebuild_to_vec(), "click");
-        let (stage, status) = signals.borrow()[0];
+        let (stage, status, session_expired) = signals.borrow()[0];
         Self {
             dom,
             buttons,
             agreed,
             stage,
             status,
+            session_expired,
         }
     }
 
@@ -346,6 +363,16 @@ impl Dialog {
     async fn set_status(&mut self, to: ConnectorStatus) {
         let mut status = self.status;
         self.dom.in_runtime(|| status.set(to));
+        self.run_effects().await;
+    }
+
+    async fn expire_session(&mut self) {
+        let mut session_expired = self.session_expired;
+        self.dom.in_runtime(|| session_expired.set(true));
+        self.run_effects().await;
+    }
+
+    async fn run_effects(&mut self) {
         let wait = std::time::Duration::from_millis(50);
         let _ = tokio::time::timeout(wait, async {
             loop {
@@ -442,14 +469,21 @@ async fn disconnecting_forgets_a_started_chat() {
 }
 
 #[tokio::test]
-async fn disconnecting_drops_a_capture_whose_chat_has_not_started() {
+async fn a_disconnect_or_an_expired_session_drops_a_capture_that_waits() {
     let workspace = tempfile::tempdir().unwrap();
     for start in [
         CaptureStage::Confirm,
+        CaptureStage::Preparing,
         CaptureStage::Agreed,
         CaptureStage::Starting,
         CaptureStage::Sending,
     ] {
+        let capture = copied(workspace.path());
+        let mut dialog = Dialog::new(start(capture.clone()));
+        dialog.expire_session().await;
+        assert_eq!(dialog.stage(), CaptureStage::Idle);
+        assert!(!capture.path.exists());
+
         let capture = copied(workspace.path());
         let mut dialog = Dialog::new(start(capture.clone()));
         dialog.set_status(ConnectorStatus::Reconnecting).await;
@@ -457,6 +491,50 @@ async fn disconnecting_drops_a_capture_whose_chat_has_not_started() {
         dialog.set_status(ConnectorStatus::Disconnected).await;
         assert_eq!(dialog.stage(), CaptureStage::Idle);
         assert!(!capture.path.exists());
+    }
+}
+
+#[test]
+fn a_capture_goes_on_after_the_install_unless_it_was_withdrawn() {
+    let capture = request("a.pcap", "/workspace/a.pcap");
+    let other = request("b.pcap", "/workspace/b.pcap");
+    let preparing = CaptureStage::Preparing(capture.clone());
+    let failed = Err("no tshark".to_string());
+    for (start, ready, end, opened) in [
+        (
+            preparing.clone(),
+            Ok(capture.clone()),
+            CaptureStage::Agreed(capture.clone()),
+            1,
+        ),
+        (
+            preparing,
+            failed.clone(),
+            CaptureStage::Failed("no tshark".to_string()),
+            0,
+        ),
+        (
+            CaptureStage::Idle,
+            Ok(capture.clone()),
+            CaptureStage::Idle,
+            0,
+        ),
+        (
+            CaptureStage::Preparing(other.clone()),
+            failed,
+            CaptureStage::Preparing(other),
+            0,
+        ),
+    ] {
+        let dialog = Dialog::new(start);
+        let chats = std::cell::Cell::new(0);
+        dialog.dom.in_runtime(|| {
+            finish_preparing(dialog.stage, capture.clone(), ready, || {
+                chats.set(chats.get() + 1)
+            })
+        });
+        assert_eq!(dialog.stage(), end);
+        assert_eq!(chats.get(), opened);
     }
 }
 
@@ -469,7 +547,7 @@ fn analyze_keeps_the_copy_and_starts_the_work() {
     let dialog = Dialog::new(CaptureStage::Confirm(capture.clone()));
     dialog.click(ANALYZE);
     assert!(capture.path.exists());
-    assert_eq!(dialog.stage(), CaptureStage::Working(PREPARING));
+    assert_eq!(dialog.stage(), CaptureStage::Preparing(capture));
 }
 
 #[test]
@@ -484,7 +562,7 @@ fn the_notice_makes_all_four_statements_and_sends_nothing() {
         "other people in your Strike48 tenant who can use this Pick may be able to read it",
         "stays in Strike48 until you delete it, also after the copy is removed",
         "removes its copy when you disconnect or sign out",
-        "the next time it starts",
+        "the next time it starts while no other Pick is running",
     ] {
         assert!(html.contains(statement), "missing {statement:?} in {html}");
     }
@@ -493,7 +571,9 @@ fn the_notice_makes_all_four_statements_and_sends_nothing() {
 
 #[test]
 fn progress_and_errors_are_shown_and_idle_shows_nothing() {
-    assert!(Dialog::new(CaptureStage::Working(PREPARING))
+    assert!(Dialog::new(CaptureStage::Copying).html().contains(COPYING));
+    let capture = request("a.pcap", "/workspace/a.pcap");
+    assert!(Dialog::new(CaptureStage::Preparing(capture))
         .html()
         .contains("can take a few minutes"));
     assert!(Dialog::new(CaptureStage::Failed("disk is full".into()))
@@ -637,7 +717,7 @@ fn stage_after_adding(files: &[&str], start: CaptureStage, status: ConnectorStat
 #[test]
 fn adding_starts_a_copy_or_says_why_not() {
     let add = |files: &[&str], status| stage_after_adding(files, CaptureStage::Idle, status);
-    assert!(add(&["a.pcap"], ConnectorStatus::Registered).contains(COPYING));
+    assert!(add(&["a.pcap"], ConnectorStatus::Registered).contains("Copying"));
     assert!(add(&["a", "b"], ConnectorStatus::Registered).contains(ONE_AT_A_TIME));
     assert!(add(&["a.pcap"], ConnectorStatus::Disconnected).contains(NOT_CONNECTED));
     // Closing the picker without a choice.
@@ -646,7 +726,7 @@ fn adding_starts_a_copy_or_says_why_not() {
 
 #[test]
 fn a_second_capture_does_not_replace_one_that_waits() {
-    let first = CaptureRequest::new("first.pcap".into(), "/workspace/first.pcap".into());
+    let first = request("first.pcap", "/workspace/first.pcap");
     let waiting = CaptureStage::Agreed(first);
     let after = stage_after_adding(&["b.pcap"], waiting, ConnectorStatus::Registered);
     assert!(after.contains("first.pcap"), "{after}");

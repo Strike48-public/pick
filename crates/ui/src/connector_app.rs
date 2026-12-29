@@ -540,6 +540,8 @@ pub fn connector_app(cfg: ConnectorAppConfig) -> Element {
     // context so EasyModeShell and ChatPanel can read it. `dispatch` (below) is
     // the ONLY writer.
     let flow = use_context_provider(|| Signal::new(AuthFlow::Restoring));
+    let session_expired =
+        use_memo(move || matches!(*flow.read(), AuthFlow::Failed { reauth: true, .. }));
 
     // Single writer for `flow`. Plain Fn (no RefCell) — signals are Copy and
     // use interior mutability. Rebind captured signals as mut inside the closure
@@ -1296,6 +1298,7 @@ pub fn connector_app(cfg: ConnectorAppConfig) -> Element {
                 CaptureDialog {
                     stage: capture_stage,
                     status,
+                    session_expired,
                     open_chat: move |_| active_page.set(NavPage::Chat),
                 }
             }
