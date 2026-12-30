@@ -105,4 +105,7 @@ serde_json = { workspace = true }
 # PentestTool impl in the pick_connector chain test (pick#476). async-trait is
 # unconditional in the workspace, repeated here so the test module owns its dep.
 async-trait = { workspace = true }
-
+# LiveView pool in the desktop event reader test. Declared here for the same reason
+# as dioxus-ssr above: both are optional in [dependencies].
+dioxus-liveview = { workspace = true }
+futures = { workspace = true }
