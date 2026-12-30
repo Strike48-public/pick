@@ -27,9 +27,9 @@ impl Default for LiveViewPool {
 
 impl LiveViewPool {
     pub fn new() -> Self {
-        // Set the event converter
-        dioxus_html::set_event_converter(Box::new(SerializedHtmlEventConverter));
-
+        // [STRIKE48-PATCH thread-event-converter] upstream sets the process-wide event
+        // converter here, which replaces the one of a desktop window in the same
+        // process. `launch_virtualdom` sets it for the pool's own threads instead.
         LiveViewPool {
             pool: LocalPoolHandle::new(
                 std::thread::available_parallelism()
@@ -62,7 +62,12 @@ impl LiveViewPool {
         ws: impl LiveViewSocket,
         make_app: F,
     ) -> Result<(), LiveViewError> {
-        match self.pool.spawn_pinned(move || run(make_app(), ws)).await {
+        // [STRIKE48-PATCH thread-event-converter] see `new`.
+        let start = move || {
+            dioxus_html::set_thread_event_converter(Box::new(SerializedHtmlEventConverter));
+            run(make_app(), ws)
+        };
+        match self.pool.spawn_pinned(start).await {
             Ok(Ok(_)) => Ok(()),
             Ok(Err(e)) => Err(e),
             Err(_) => Err(LiveViewError::SendingFailed),

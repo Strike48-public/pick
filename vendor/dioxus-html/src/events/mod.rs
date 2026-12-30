@@ -72,11 +72,28 @@ pub fn set_event_converter(converter: Box<dyn HtmlEventConverter>) {
     *EVENT_CONVERTER.write().unwrap() = Some(converter);
 }
 
+// [STRIKE48-PATCH thread-event-converter] upstream has only the process-wide
+// converter above, so a second renderer in the same process breaks the first one.
+thread_local! {
+    static THREAD_EVENT_CONVERTER: std::cell::RefCell<Option<std::rc::Rc<dyn HtmlEventConverter>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Set the converter for events handled on this thread. It is used in place of the
+/// process-wide one, which stays as it is for all other threads.
+pub fn set_thread_event_converter(converter: Box<dyn HtmlEventConverter>) {
+    THREAD_EVENT_CONVERTER.with(|c| *c.borrow_mut() = Some(converter.into()));
+}
+
 #[inline]
 pub(crate) fn with_event_converter<F, R>(f: F) -> R
 where
     F: FnOnce(&dyn HtmlEventConverter) -> R,
 {
+    // [STRIKE48-PATCH thread-event-converter]
+    if let Some(converter) = THREAD_EVENT_CONVERTER.with(|c| c.borrow().clone()) {
+        return f(&*converter);
+    }
     let converter = EVENT_CONVERTER.read().unwrap();
     f(converter.as_ref().unwrap().as_ref())
 }
