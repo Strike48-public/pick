@@ -25,7 +25,7 @@ pub use components::*;
 #[cfg(feature = "connector")]
 pub use connector_app::{connector_app, ConnectorAppConfig};
 #[cfg(feature = "connector")]
-pub use liveview_connector::{ConnectorEvent, LiveViewConnector};
+pub use liveview_connector::{ConnectorEvent, ConnectorSession, LiveViewConnector};
 pub use liveview_server::*;
 pub use theme::*;
 
@@ -80,16 +80,22 @@ pub struct EventLoopSignals {
 ///
 /// Log and tool events need nothing here: the connector's `send_event` already
 /// wrote their lines to the shared Logs buffer ([`pentest_core::ui_log`]).
+///
+/// Ends with the connection: once the user disconnected, a late event would
+/// change the status of the next connection, or store the token of a user who
+/// signed out.
 #[cfg(feature = "connector")]
 pub async fn run_event_loop(
     mut event_rx: tokio::sync::broadcast::Receiver<ConnectorEvent>,
     mut signals: EventLoopSignals,
+    session: ConnectorSession,
 ) {
     use dioxus::prelude::{ReadableExt, WritableExt};
     use pentest_core::settings::save_settings;
 
     loop {
         match event_rx.recv().await {
+            Ok(_) if session.is_stopped() => break,
             Ok(event) => match event {
                 ConnectorEvent::StatusChanged(new_status) => {
                     signals.status.set(new_status);

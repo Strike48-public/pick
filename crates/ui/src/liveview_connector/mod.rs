@@ -42,8 +42,11 @@ mod auth;
 mod injections;
 pub mod llm_proxy;
 mod pick_connector;
+mod session;
 mod token_refresh;
 mod tools;
+
+pub use session::ConnectorSession;
 
 use crate::liveview_server::{start_liveview_server, LiveViewConfig, LiveViewHandle};
 use dashmap::DashMap;

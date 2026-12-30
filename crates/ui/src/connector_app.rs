@@ -8,7 +8,6 @@
 
 use dioxus::prelude::*;
 use std::sync::Arc;
-use tokio::sync::RwLock;
 
 use pentest_core::config::{BorderRadius, ConnectorConfig, Density, ShellMode, Theme};
 use pentest_core::settings::{load_settings, save_settings};
@@ -27,8 +26,8 @@ use crate::components::{
 use crate::download_manager::is_blackarch_ready;
 use crate::logs_feed::use_ui_log_lines;
 use crate::{
-    compute_screen, mobile_css, run_event_loop, utils_css, AppScreen, EventLoopSignals,
-    LiveViewConnector,
+    compute_screen, mobile_css, run_event_loop, utils_css, AppScreen, ConnectorSession,
+    EventLoopSignals, LiveViewConnector,
 };
 
 // ---------------------------------------------------------------------------
@@ -336,6 +335,45 @@ fn apply_auth_event(
     flow.set(next);
     if expired != *session_expired.peek() {
         session_expired.set(expired);
+    }
+}
+
+/// Count one more connect, disconnect or sign-out and return its number.
+fn next_attempt(mut attempts: Signal<u64>) -> u64 {
+    let attempt = *attempts.peek() + 1;
+    attempts.set(attempt);
+    attempt
+}
+
+/// End the connection in the background, remove its workspace and tell the user
+/// about a file that could not be removed.
+fn end_connection(
+    connector: Signal<Option<ConnectorSession>>,
+    attempts: Signal<u64>,
+    notice: Signal<Option<String>>,
+) {
+    next_attempt(attempts);
+    // Cloned out of the signal: a borrow held across the await would panic when
+    // a reconnect sets it.
+    let Some(session) = connector.peek().clone() else {
+        return;
+    };
+    // Now, not in the task: a reconnect has to see that this one is ending.
+    session.request_stop();
+    spawn(async move {
+        add_not_removed(notice, &session.close().await);
+    });
+}
+
+/// Wait until a connection the user ended has removed its workspace: the next
+/// connection to the same host uses the same folder.
+async fn wait_for_ending_connection(
+    connector: Signal<Option<ConnectorSession>>,
+    notice: Signal<Option<String>>,
+) {
+    let previous = connector.peek().clone();
+    if let Some(previous) = previous.filter(ConnectorSession::is_stopped) {
+        add_not_removed(notice, &previous.close().await);
     }
 }
 
@@ -653,7 +691,10 @@ pub fn connector_app(cfg: ConnectorAppConfig) -> Element {
         }
     });
 
-    let connector: Signal<Option<Arc<RwLock<LiveViewConnector>>>> = use_signal(|| None);
+    let connector: Signal<Option<ConnectorSession>> = use_signal(|| None);
+    // Counts connects, disconnects and sign-outs, so a connect that had to wait
+    // can tell that the user has moved on.
+    let connect_attempt = use_signal(|| 0u64);
 
     // ---- connect handler ----
     let mut on_connect = move |(mut new_config, remember): (ConnectorConfig, bool)| {
@@ -754,7 +795,14 @@ pub fn connector_app(cfg: ConnectorAppConfig) -> Element {
         let instance_id_for_poll = new_config.instance_id.clone();
         let initial_tenant_for_poll = new_config.tenant_id.clone();
 
+        let attempt = next_attempt(connect_attempt);
+
         spawn(async move {
+            wait_for_ending_connection(connector, not_removed_notice).await;
+            if *connect_attempt.peek() != attempt {
+                return;
+            }
+
             let tools = (cfg.create_tools)();
             let lv_connector = LiveViewConnector::new(new_config, tools);
 
@@ -774,9 +822,11 @@ pub fn connector_app(cfg: ConnectorAppConfig) -> Element {
                 }
             )));
 
-            // Rebind as mut only when shell-ws needs to call start_liveview_server.
-            #[cfg(feature = "shell-ws")]
-            let mut lv_connector = lv_connector;
+            // From here on a disconnect ends this connection, even while the
+            // server below is still starting.
+            let event_rx = lv_connector.event_rx();
+            let session = ConnectorSession::new(lv_connector);
+            connector.set(Some(session.clone()));
 
             if !ws_path.is_empty() {
                 workspace_path.set(Some(ws_path.clone()));
@@ -786,15 +836,11 @@ pub fn connector_app(cfg: ConnectorAppConfig) -> Element {
                     tracing::debug!("starting liveview server");
                     // A failure is already on the Logs page: start_liveview_server
                     // writes it there.
-                    let _ = lv_connector
+                    let _ = session
                         .start_liveview_server(crate::shell_ws::shell_routes(cfg.shell_route_mode))
                         .await;
                 }
             }
-
-            let event_rx = lv_connector.event_rx();
-            let lv_connector = Arc::new(RwLock::new(lv_connector));
-            connector.set(Some(lv_connector.clone()));
 
             // First-run OTT self-heal: the SDK writes the canonical tenant
             // UUID to disk once OTT approval completes, but Pick's config
@@ -858,28 +904,30 @@ pub fn connector_app(cfg: ConnectorAppConfig) -> Element {
                     matrix_api_url,
                     matrix_auth_token,
                 },
+                session.clone(),
             ));
 
             // Run connector (blocking)
-            {
-                let mut conn = lv_connector.write().await;
-                if let Err(e) = conn.connect_and_run().await {
-                    let display = format!("Connection error: {}", e);
-                    pentest_core::ui_log::emit(TerminalLine::error(display.clone()));
-                    if easy_mode {
-                        // A staged OTT is single-use; a failed registration
-                        // consumed or invalidated it, so drop it (a retry
-                        // re-mints a fresh one).
-                        pentest_core::matrix::clear_staged_ott();
-                        std::env::remove_var("STRIKE48_REGISTRATION_TOKEN_FILE");
-                        status.set(ConnectorStatus::Disconnected);
-                    } else {
-                        // Standard shell: surface to the Connect-screen banner.
-                        // status flips to Error which routes there; without this
-                        // the error would be silent (terminal isn't rendered).
-                        connect_error.set(Some(display));
-                        status.set(ConnectorStatus::Error(e));
-                    }
+            if let Err(e) = session.run().await {
+                // The user has already left this connection.
+                if session.is_stopped() {
+                    return;
+                }
+                let display = format!("Connection error: {}", e);
+                pentest_core::ui_log::emit(TerminalLine::error(display.clone()));
+                if easy_mode {
+                    // A staged OTT is single-use; a failed registration
+                    // consumed or invalidated it, so drop it (a retry
+                    // re-mints a fresh one).
+                    pentest_core::matrix::clear_staged_ott();
+                    std::env::remove_var("STRIKE48_REGISTRATION_TOKEN_FILE");
+                    status.set(ConnectorStatus::Disconnected);
+                } else {
+                    // Standard shell: surface to the Connect-screen banner.
+                    // status flips to Error which routes there; without this
+                    // the error would be silent (terminal isn't rendered).
+                    connect_error.set(Some(display));
+                    status.set(ConnectorStatus::Error(e));
                 }
             }
         });
@@ -1104,26 +1152,15 @@ pub fn connector_app(cfg: ConnectorAppConfig) -> Element {
 
             // Update the UI state SYNCHRONOUSLY, before the async connector
             // shutdown — same pattern as the logout handler. Cancel during
-            // SigningIn/Registering must feel instant: the connector shutdown
-            // below awaits an RwLock read that can block while the OAuth browser
-            // flow is in flight, and if the `dispatch(Disconnected)` lived after
-            // that await the ConnectingScreen would stay up and Cancel looked
-            // dead. Dispatch first, then tear the connector down in the background.
+            // SigningIn/Registering must feel instant, and the connection can
+            // take seconds to end. Dispatch first, then tear the connector down
+            // in the background.
             status.set(ConnectorStatus::Disconnected);
             connecting_step.set(None);
             pentest_core::ui_log::emit(TerminalLine::info("Disconnected"));
             dispatch(AuthEvent::Disconnected);
 
-            spawn(async move {
-                // Clone the Arc out and drop the signal borrow before awaiting (see
-                // the logout handler): holding connector.peek() across .await races
-                // connector.set(...) on reconnect and panics with AlreadyBorrowed.
-                let conn_arc = connector.peek().as_ref().cloned();
-                if let Some(conn) = conn_arc {
-                    let not_removed = conn.read().await.shutdown();
-                    add_not_removed(not_removed_notice, &not_removed);
-                }
-            });
+            end_connection(connector, connect_attempt, not_removed_notice);
         }
     };
 
@@ -1159,10 +1196,9 @@ pub fn connector_app(cfg: ConnectorAppConfig) -> Element {
             let mut connecting_step = connecting_step;
             let dispatch = dispatch.clone();
             // Update the UI state SYNCHRONOUSLY, before the async connector
-            // shutdown. Previously these ran after `conn.read().await.shutdown()`
-            // inside the spawn; if that RwLock read blocks (the event loop can
-            // hold the lock), the token clear + LoggedOut dispatch never ran, so
-            // the shell stayed "logged in" and logout appeared to do nothing.
+            // shutdown: the connection can take seconds to end, and until the
+            // token clear + LoggedOut dispatch ran the shell would stay
+            // "logged in" and logout would appear to do nothing.
             // The token was already cleared from the session store synchronously
             // above; mirror that into the UI signals + flow here, then shut the
             // connector down in the background.
@@ -1170,17 +1206,7 @@ pub fn connector_app(cfg: ConnectorAppConfig) -> Element {
             connecting_step.set(None);
             status.set(ConnectorStatus::Disconnected);
             dispatch(AuthEvent::LoggedOut);
-            spawn(async move {
-                // Clone the Arc out and DROP the signal borrow before awaiting.
-                // Holding `connector.peek()` across `.await` keeps the signal
-                // borrowed while `connector.set(...)` (connect path) runs,
-                // panicking with AlreadyBorrowed on a logout->reconnect race.
-                let conn_arc = connector.peek().as_ref().cloned();
-                if let Some(conn) = conn_arc {
-                    let not_removed = conn.read().await.shutdown();
-                    add_not_removed(not_removed_notice, &not_removed);
-                }
-            });
+            end_connection(connector, connect_attempt, not_removed_notice);
         }
     };
 
@@ -1693,6 +1719,120 @@ pub fn connector_app(cfg: ConnectorAppConfig) -> Element {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ConnectorEvent;
+
+    /// What a disconnect and a late event did.
+    #[component]
+    fn DisconnectHarness(instance_id: String) -> Element {
+        let status = use_signal(|| ConnectorStatus::Connecting);
+        let connecting_step = use_signal(|| None);
+        let config = use_signal(ConnectorConfig::default);
+        let settings = use_signal(pentest_core::config::AppSettings::default);
+        let matrix_api_url = use_signal(String::new);
+        let matrix_auth_token = use_signal(String::new);
+        let connector = use_signal(|| None);
+        let attempts = use_signal(|| 0);
+        let notice = use_signal(|| None);
+        let mut done = use_signal(|| false);
+        use_hook(|| {
+            let mut connector = connector;
+            let config_now = ConnectorConfig {
+                instance_id: instance_id.clone(),
+                ..ConnectorConfig::default()
+            };
+            let lv_connector =
+                LiveViewConnector::new(config_now, pentest_core::tools::ToolRegistry::new());
+            let workspace = lv_connector.workspace_path().unwrap().clone();
+            let events = lv_connector.event_tx.clone();
+            let event_rx = lv_connector.event_rx();
+            let session = ConnectorSession::new(lv_connector);
+            connector.set(Some(session.clone()));
+            let signals = EventLoopSignals {
+                status,
+                connecting_step,
+                config,
+                settings,
+                matrix_api_url,
+                matrix_auth_token,
+            };
+            spawn(async move {
+                let registered = ConnectorEvent::StatusChanged(ConnectorStatus::Registered);
+                let late = ConnectorEvent::StatusChanged(ConnectorStatus::Disconnected);
+                assert!(events.send(registered).is_ok());
+                let event_loop = run_event_loop(event_rx, signals, session.clone());
+                let user = async {
+                    while *status.peek() != ConnectorStatus::Registered {
+                        tokio::task::yield_now().await;
+                    }
+                    end_connection(connector, attempts, notice);
+                    assert!(session.is_stopped(), "a reconnect must see it at once");
+                    assert!(events.send(late).is_ok());
+                };
+                tokio::join!(event_loop, user);
+                while workspace.exists() {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                done.set(true);
+            });
+        });
+        rsx! { "done={done} status={status:?} attempts={attempts} notice={notice:?}" }
+    }
+
+    #[tokio::test]
+    async fn a_disconnect_removes_the_workspace_and_silences_the_connection() {
+        let instance_id = format!("disconnect-test-{}", uuid::Uuid::new_v4());
+        let workspace = pentest_core::workspace::workspace_root().join(&instance_id);
+        let props = DisconnectHarnessProps { instance_id };
+        let mut dom = VirtualDom::new_with_props(DisconnectHarness, props);
+        dom.rebuild_in_place();
+        assert!(workspace.exists());
+
+        let settled = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            while !dioxus_ssr::render(&dom).starts_with("done=true") {
+                dom.wait_for_work().await;
+                dom.render_immediate_to_vec();
+            }
+        });
+        settled.await.expect("the disconnect must finish");
+
+        assert_eq!(
+            dioxus_ssr::render(&dom),
+            "done=true status=Registered attempts=1 notice=None"
+        );
+        assert!(!workspace.exists());
+    }
+
+    #[tokio::test]
+    async fn a_reconnect_waits_until_the_last_workspace_is_gone() {
+        let config = ConnectorConfig {
+            instance_id: format!("reconnect-test-{}", uuid::Uuid::new_v4()),
+            ..ConnectorConfig::default()
+        };
+        let lv_connector = LiveViewConnector::new(config, pentest_core::tools::ToolRegistry::new());
+        let workspace = lv_connector.workspace_path().unwrap().clone();
+        let session = ConnectorSession::new(lv_connector);
+        let dom = VirtualDom::new(|| rsx! {});
+        let (connector, notice) = dom.in_scope(ScopeId::ROOT, || {
+            (Signal::new(Some(session.clone())), Signal::new(None))
+        });
+        let short = std::time::Duration::from_millis(100);
+        let long = std::time::Duration::from_secs(10);
+
+        // A connection that nobody ended is not waited for, or closed.
+        let run = session.hold_like_a_run(short * 3).await;
+        let waited = tokio::time::timeout(long, wait_for_ending_connection(connector, notice));
+        waited.await.expect("nothing to wait for");
+        assert!(workspace.exists());
+
+        session.request_stop();
+        let reconnect = wait_for_ending_connection(connector, notice);
+        tokio::pin!(reconnect);
+        assert!(tokio::time::timeout(short, &mut reconnect).await.is_err());
+        assert!(tokio::time::timeout(long, reconnect).await.is_ok());
+        assert!(!workspace.exists());
+        run.await.unwrap();
+        drop(dom);
+    }
 
     #[component]
     fn AuthHarness(start: AuthFlow, events: Vec<AuthEvent>) -> Element {
