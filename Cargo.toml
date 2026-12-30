@@ -122,7 +122,7 @@ strip = true
 #   vendor/dioxus-liveview/PATCHES.md        — webview2-ipc (dioxus.send reverse channel
 #                                              dead on WebView2), form-downcast (input crash),
 #                                              thread-event-converter (with dioxus-html)
-#   vendor/dioxus-html/PATCHES.md            — thread-event-converter (the built-in web server
+#   vendor/dioxus-html/PATCHES.md            - thread-event-converter (the built-in web server
 #                                              broke typing in the desktop window)
 # To audit: `git grep -n STRIKE48-PATCH vendor/`. On upgrade, re-vendor then
 # re-apply per each PATCHES.md; drop any patch that has landed upstream.
