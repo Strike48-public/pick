@@ -282,7 +282,7 @@ pub async fn start_liveview_server(
     let _ = WORKSPACE_PATH.set(config.workspace_path.clone());
 
     // Use `.with_app()` which creates a LiveViewPool that sets the web event
-    // converter on its own threads — required for onclick and other event
+    // converter on its own threads, which is required for onclick and other event
     // handlers to work in the LiveView context.
     let router = Router::new()
         .with_app("/", LiveViewApp)

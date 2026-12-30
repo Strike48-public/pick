@@ -3,8 +3,8 @@
 Vendored from crates.io **dioxus-html 0.7.10** (see `Cargo.toml.orig` for the
 pristine manifest). Wired in via `[patch.crates-io]` in the repo-root `Cargo.toml`.
 
-**How to find every local change:** `git grep -n "STRIKE48-PATCH" vendor/dioxus-html`
-— every divergence from upstream carries a `[STRIKE48-PATCH <slug>]` marker at the
+**How to find every local change:** `git grep -n "STRIKE48-PATCH" vendor/dioxus-html`.
+Every divergence from upstream carries a `[STRIKE48-PATCH <slug>]` marker at the
 edit site. This file is the index; the markers are the source of truth.
 
 **On upgrade:** re-vendor the new upstream version, then re-apply each patch below
