@@ -1791,6 +1791,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_disconnect_removes_the_workspace_and_silences_the_connection() {
+        let _env = crate::liveview_connector::env_lock().await;
         let instance_id = format!("disconnect-test-{}", uuid::Uuid::new_v4());
         let workspace = pentest_core::workspace::workspace_root().join(&instance_id);
         let props = DisconnectHarnessProps { instance_id };
@@ -1815,6 +1816,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_new_connection_ends_the_one_it_replaces_first() {
+        let _env = crate::liveview_connector::env_lock().await;
         let id = format!("reconnect-test-{}", uuid::Uuid::new_v4());
         let config = ConnectorConfig {
             instance_id: id.clone(),

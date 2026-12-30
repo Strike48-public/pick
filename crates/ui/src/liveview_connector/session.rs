@@ -148,12 +148,14 @@ impl ConnectorSession {
 
 #[cfg(test)]
 mod tests {
+    use super::super::env_lock;
     use super::*;
     use pentest_core::config::ConnectorConfig;
     use pentest_core::tools::ToolRegistry;
     use std::path::PathBuf;
 
-    /// A session with an imported capture in its workspace.
+    /// A session with an imported capture in its workspace. The test holds
+    /// `env_lock`, because the workspace depends on `HOME`.
     fn session_with_a_capture() -> (ConnectorSession, PathBuf) {
         let config = ConnectorConfig {
             instance_id: format!("session-test-{}", uuid::Uuid::new_v4()),
@@ -168,6 +170,7 @@ mod tests {
 
     #[tokio::test]
     async fn closing_a_connected_session_removes_the_capture() {
+        let _env = env_lock().await;
         let (session, capture) = session_with_a_capture();
         let run = session.hold_like_a_run(Duration::ZERO).await;
 
@@ -182,6 +185,7 @@ mod tests {
 
     #[tokio::test]
     async fn closing_twice_leaves_the_next_session_its_workspace() {
+        let _env = env_lock().await;
         let (session, capture) = session_with_a_capture();
         assert!(session.close().await.is_empty());
 
@@ -196,6 +200,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_next_connection_to_the_same_host_keeps_the_files() {
+        let _env = env_lock().await;
         let (session, capture) = session_with_a_capture();
         let run = session.hold_like_a_run(Duration::from_millis(100)).await;
 
@@ -213,6 +218,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_next_connection_to_another_host_removes_the_files() {
+        let _env = env_lock().await;
         let (session, capture) = session_with_a_capture();
         let _run = session.hold_like_a_run(Duration::ZERO).await;
 
@@ -225,6 +231,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_reconnect_after_a_disconnect_does_not_keep_the_files() {
+        let _env = env_lock().await;
         let (session, capture) = session_with_a_capture();
         session.request_close();
         assert!(session.make_way_for(&session.instance_id).await.is_empty());
@@ -234,6 +241,7 @@ mod tests {
     #[cfg(all(unix, feature = "shell-ws"))]
     #[tokio::test]
     async fn the_page_server_of_the_next_connection_keeps_its_socket() {
+        let _env = env_lock().await;
         for same_host in [true, false] {
             let (old, _) = session_with_a_capture();
             let (next, _) = session_with_a_capture();
@@ -268,6 +276,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_second_close_waits_for_the_first() {
+        let _env = env_lock().await;
         let (session, capture) = session_with_a_capture();
         let guard = session.connector.clone().write_owned().await;
         let first = tokio::spawn({
