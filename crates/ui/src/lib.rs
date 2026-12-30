@@ -81,21 +81,22 @@ pub struct EventLoopSignals {
 /// Log and tool events need nothing here: the connector's `send_event` already
 /// wrote their lines to the shared Logs buffer ([`pentest_core::ui_log`]).
 ///
-/// Ends with the connection: once the user disconnected, a late event would
-/// change the status of the next connection, or store the token of a user who
-/// signed out.
+/// Ends with the connection: once `stopped` is set, a late event would change
+/// the status of the next connection, or store the token of a user who signed
+/// out. It takes the flag and not the session, because the session keeps the
+/// event channel open.
 #[cfg(feature = "connector")]
 pub async fn run_event_loop(
     mut event_rx: tokio::sync::broadcast::Receiver<ConnectorEvent>,
     mut signals: EventLoopSignals,
-    session: ConnectorSession,
+    stopped: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
     use dioxus::prelude::{ReadableExt, WritableExt};
     use pentest_core::settings::save_settings;
 
     loop {
         match event_rx.recv().await {
-            Ok(_) if session.is_stopped() => break,
+            Ok(_) if stopped.load(std::sync::atomic::Ordering::SeqCst) => break,
             Ok(event) => match event {
                 ConnectorEvent::StatusChanged(new_status) => {
                     signals.status.set(new_status);

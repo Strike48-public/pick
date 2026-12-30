@@ -359,22 +359,27 @@ fn end_connection(
         return;
     };
     // Now, not in the task: a reconnect has to see that this one is ending.
-    session.request_stop();
+    session.request_close();
     spawn(async move {
         add_not_removed(notice, &session.close().await);
     });
 }
 
-/// Wait until a connection the user ended has removed its workspace: the next
-/// connection to the same host uses the same folder.
-async fn wait_for_ending_connection(
+/// End the connection that connect number `attempt` replaces, and wait for it:
+/// nothing else can end it later, and both may use the same folder. Returns
+/// false when the user has moved on meanwhile.
+async fn replace_connection(
     connector: Signal<Option<ConnectorSession>>,
+    attempts: Signal<u64>,
+    attempt: u64,
+    next_instance_id: &str,
     notice: Signal<Option<String>>,
-) {
+) -> bool {
     let previous = connector.peek().clone();
-    if let Some(previous) = previous.filter(ConnectorSession::is_stopped) {
-        add_not_removed(notice, &previous.close().await);
+    if let Some(previous) = previous {
+        add_not_removed(notice, &previous.make_way_for(next_instance_id).await);
     }
+    *attempts.peek() == attempt
 }
 
 /// Shared connector app component.
@@ -798,8 +803,14 @@ pub fn connector_app(cfg: ConnectorAppConfig) -> Element {
         let attempt = next_attempt(connect_attempt);
 
         spawn(async move {
-            wait_for_ending_connection(connector, not_removed_notice).await;
-            if *connect_attempt.peek() != attempt {
+            let current = replace_connection(
+                connector,
+                connect_attempt,
+                attempt,
+                &new_config.instance_id,
+                not_removed_notice,
+            );
+            if !current.await {
                 return;
             }
 
@@ -904,12 +915,12 @@ pub fn connector_app(cfg: ConnectorAppConfig) -> Element {
                     matrix_api_url,
                     matrix_auth_token,
                 },
-                session.clone(),
+                session.stop_flag(),
             ));
 
             // Run connector (blocking)
             if let Err(e) = session.run().await {
-                // The user has already left this connection.
+                // The user has already left or replaced this connection.
                 if session.is_stopped() {
                     return;
                 }
@@ -1759,7 +1770,7 @@ mod tests {
                 let registered = ConnectorEvent::StatusChanged(ConnectorStatus::Registered);
                 let late = ConnectorEvent::StatusChanged(ConnectorStatus::Disconnected);
                 assert!(events.send(registered).is_ok());
-                let event_loop = run_event_loop(event_rx, signals, session.clone());
+                let event_loop = run_event_loop(event_rx, signals, session.stop_flag());
                 let user = async {
                     while *status.peek() != ConnectorStatus::Registered {
                         tokio::task::yield_now().await;
@@ -1803,34 +1814,38 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_reconnect_waits_until_the_last_workspace_is_gone() {
+    async fn a_new_connection_ends_the_one_it_replaces_first() {
+        let id = format!("reconnect-test-{}", uuid::Uuid::new_v4());
         let config = ConnectorConfig {
-            instance_id: format!("reconnect-test-{}", uuid::Uuid::new_v4()),
+            instance_id: id.clone(),
             ..ConnectorConfig::default()
         };
         let lv_connector = LiveViewConnector::new(config, pentest_core::tools::ToolRegistry::new());
         let workspace = lv_connector.workspace_path().unwrap().clone();
         let session = ConnectorSession::new(lv_connector);
         let dom = VirtualDom::new(|| rsx! {});
-        let (connector, notice) = dom.in_scope(ScopeId::ROOT, || {
-            (Signal::new(Some(session.clone())), Signal::new(None))
+        let (connector, mut attempts, notice) = dom.in_scope(ScopeId::ROOT, || {
+            let connector = Signal::new(Some(session.clone()));
+            (connector, Signal::new(1), Signal::new(None))
         });
         let short = std::time::Duration::from_millis(100);
         let long = std::time::Duration::from_secs(10);
 
-        // A connection that nobody ended is not waited for, or closed.
+        // Signed in again without a disconnect: the live connection ends.
         let run = session.hold_like_a_run(short * 3).await;
-        let waited = tokio::time::timeout(long, wait_for_ending_connection(connector, notice));
-        waited.await.expect("nothing to wait for");
+        let replaced = replace_connection(connector, attempts, 1, &id, notice);
+        tokio::pin!(replaced);
+        assert!(tokio::time::timeout(short, &mut replaced).await.is_err());
+        assert_eq!(tokio::time::timeout(long, replaced).await, Ok(true));
+        assert!(run.is_finished());
         assert!(workspace.exists());
 
-        session.request_stop();
-        let reconnect = wait_for_ending_connection(connector, notice);
-        tokio::pin!(reconnect);
-        assert!(tokio::time::timeout(short, &mut reconnect).await.is_err());
-        assert!(tokio::time::timeout(long, reconnect).await.is_ok());
+        // A disconnect in between: the folder goes, and so does the attempt.
+        attempts.set(2);
+        session.request_close();
+        let replaced = replace_connection(connector, attempts, 1, &id, notice);
+        assert_eq!(tokio::time::timeout(long, replaced).await, Ok(false));
         assert!(!workspace.exists());
-        run.await.unwrap();
         drop(dom);
     }
 

@@ -1294,6 +1294,14 @@ impl LiveViewConnector {
         Ok(())
     }
 
+    /// Stop the LiveView server and wait until its address is free again.
+    pub(crate) async fn stop_liveview_server(&self) {
+        if let Some(handle) = &self.liveview_handle {
+            handle.shutdown();
+            handle.ended().await;
+        }
+    }
+
     /// Signal shutdown, remove the workspace and return what could not be
     /// removed.
     #[must_use = "the user has to be told about a file that was left behind"]

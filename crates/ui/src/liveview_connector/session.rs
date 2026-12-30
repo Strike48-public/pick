@@ -18,28 +18,42 @@ const STOP_GRACE: Duration = Duration::from_secs(5);
 #[derive(Clone)]
 pub struct ConnectorSession {
     connector: Arc<RwLock<LiveViewConnector>>,
+    /// Names the workspace folder.
+    instance_id: String,
     stop: Arc<AtomicBool>,
+    /// The workspace goes too, not just the run.
+    closing: Arc<AtomicBool>,
     closed: Arc<Mutex<bool>>,
 }
 
 impl ConnectorSession {
     pub fn new(connector: LiveViewConnector) -> Self {
         Self {
+            instance_id: connector.config.instance_id.clone(),
             stop: connector.shutdown.clone(),
+            closing: Arc::new(AtomicBool::new(false)),
             connector: Arc::new(RwLock::new(connector)),
             closed: Arc::new(Mutex::new(false)),
         }
     }
 
-    /// Ask the run to end, without waiting for it.
-    pub fn request_stop(&self) {
+    /// Mark the connection as ended by the user, without waiting for it.
+    /// [`Self::close`] does the work.
+    pub fn request_close(&self) {
+        self.closing.store(true, Ordering::SeqCst);
         self.stop.store(true, Ordering::SeqCst);
     }
 
-    /// True once the user ended this connection. What it still reports is then
-    /// out of date.
+    /// True once this connection was ended or replaced. What it still reports
+    /// is then out of date.
     pub fn is_stopped(&self) -> bool {
         self.stop.load(Ordering::SeqCst)
+    }
+
+    /// The flag behind [`Self::is_stopped`], for a task that must not keep the
+    /// connector itself alive.
+    pub fn stop_flag(&self) -> Arc<AtomicBool> {
+        self.stop.clone()
     }
 
     /// See [`LiveViewConnector::start_liveview_server`].
@@ -62,14 +76,32 @@ impl ConnectorSession {
     /// folder.
     #[must_use = "the user has to be told about a file that was left behind"]
     pub async fn close(&self) -> Vec<NotRemoved> {
-        self.request_stop();
+        self.request_close();
         let mut closed = self.closed.lock().await;
         if *closed {
             return Vec::new();
         }
-        let not_removed = self.connector.read().await.shutdown();
+        let connector = self.connector.read().await;
+        connector.stop_liveview_server().await;
+        let not_removed = connector.shutdown();
         *closed = true;
         not_removed
+    }
+
+    /// End this connection because the connection `next_instance_id` replaces
+    /// it, and return what could not be removed.
+    ///
+    /// The same id means the same folder. The user did not disconnect then, for
+    /// example when only the sign-in had expired, so the files stay, and the
+    /// next connection removes them when it is closed.
+    #[must_use = "the user has to be told about a file that was left behind"]
+    pub async fn make_way_for(&self, next_instance_id: &str) -> Vec<NotRemoved> {
+        if self.closing.load(Ordering::SeqCst) || self.instance_id != next_instance_id {
+            return self.close().await;
+        }
+        self.stop.store(true, Ordering::SeqCst);
+        self.connector.read().await.stop_liveview_server().await;
+        Vec::new()
     }
 }
 
@@ -160,6 +192,78 @@ mod tests {
 
         assert!(capture.exists());
         std::fs::remove_dir_all(workspace).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_next_connection_to_the_same_host_keeps_the_files() {
+        let (session, capture) = session_with_a_capture();
+        let run = session.hold_like_a_run(Duration::from_millis(100)).await;
+
+        let made_way = session.make_way_for(&session.instance_id);
+        let left = tokio::time::timeout(Duration::from_secs(10), made_way).await;
+
+        assert!(left.expect("the run was asked to end").is_empty());
+        assert!(run.is_finished(), "two runs must not share an identity");
+        assert!(capture.exists());
+
+        // The user can still end it, for example before the next one starts.
+        assert!(session.close().await.is_empty());
+        assert!(!capture.exists());
+    }
+
+    #[tokio::test]
+    async fn the_next_connection_to_another_host_removes_the_files() {
+        let (session, capture) = session_with_a_capture();
+        let _run = session.hold_like_a_run(Duration::ZERO).await;
+
+        let made_way = session.make_way_for("another-instance");
+        let left = tokio::time::timeout(Duration::from_secs(10), made_way).await;
+
+        assert!(left.expect("the run was asked to end").is_empty());
+        assert!(!capture.exists());
+    }
+
+    #[tokio::test]
+    async fn a_reconnect_after_a_disconnect_does_not_keep_the_files() {
+        let (session, capture) = session_with_a_capture();
+        session.request_close();
+        assert!(session.make_way_for(&session.instance_id).await.is_empty());
+        assert!(!capture.exists());
+    }
+
+    #[cfg(all(unix, feature = "shell-ws"))]
+    #[tokio::test]
+    async fn the_page_server_of_the_next_connection_keeps_its_socket() {
+        for same_host in [true, false] {
+            let (old, _) = session_with_a_capture();
+            let (next, _) = session_with_a_capture();
+            let next_id = if same_host {
+                &old.instance_id
+            } else {
+                &next.instance_id
+            };
+            old.start_liveview_server(axum::Router::new())
+                .await
+                .unwrap();
+
+            assert!(old.make_way_for(next_id).await.is_empty());
+            next.start_liveview_server(axum::Router::new())
+                .await
+                .unwrap();
+            // Longer than a server takes to notice that it was stopped.
+            tokio::time::sleep(Duration::from_millis(400)).await;
+
+            let address = {
+                let connector = next.connector.read().await;
+                connector.liveview_handle.as_ref().unwrap().base_url()
+            };
+            let path = address.strip_prefix("unix://").unwrap();
+            let connected = tokio::net::UnixStream::connect(path).await;
+            assert!(connected.is_ok(), "same host: {same_host}: {connected:?}");
+
+            assert!(next.close().await.is_empty());
+            assert!(old.close().await.is_empty());
+        }
     }
 
     #[tokio::test]
