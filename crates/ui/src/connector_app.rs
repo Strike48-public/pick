@@ -16,7 +16,7 @@ use pentest_core::state::ConnectorStatus;
 use pentest_core::terminal::TerminalLine;
 use pentest_core::tools::ToolRegistry;
 
-use crate::auth_flow::{reduce, AuthEvent, AuthFlow};
+use crate::auth_flow::{self, reduce, AuthEvent, AuthFlow};
 use crate::components::icons::MessageCircle;
 use crate::components::{
     add_capture, add_not_removed, report_start, AppLayout, CaptureDialog, CaptureDropArea,
@@ -321,6 +321,24 @@ fn derive_api_url(host: &str, use_tls: bool) -> String {
     pentest_core::connector_registration::derive_api_url(host, use_tls)
 }
 
+/// The only writer of `flow` and `session_expired`.
+fn apply_auth_event(
+    mut flow: Signal<AuthFlow>,
+    mut session_expired: Signal<bool>,
+    event: AuthEvent,
+) {
+    let prev = flow.peek().clone();
+    let next = reduce(prev.clone(), event.clone());
+    // Debug-level trace of every auth-flow transition: invaluable for
+    // diagnosing sign-in/logout issues; off unless RUST_LOG=debug.
+    tracing::debug!("[AUTHFLOW] {:?} --{:?}--> {:?}", prev, event, next);
+    let expired = auth_flow::session_expired(*session_expired.peek(), &next, &event);
+    flow.set(next);
+    if expired != *session_expired.peek() {
+        session_expired.set(expired);
+    }
+}
+
 /// Shared connector app component.
 ///
 /// Call this from a thin platform-specific wrapper component, e.g.:
@@ -524,8 +542,10 @@ pub fn connector_app(cfg: ConnectorAppConfig) -> Element {
     let mut active_page = use_signal(|| NavPage::Dashboard);
     let workspace_path: Signal<Option<String>> = use_signal(|| None);
     let capture_stage = use_signal(CaptureStage::default);
+    let session_expired = use_signal(|| false);
     let add_files = use_callback(move |files| {
-        add_capture(capture_stage, files, status, workspace_path.peek().clone())
+        let workspace = workspace_path.peek().clone();
+        add_capture(capture_stage, files, status, session_expired, workspace)
     });
     let on_capture_files = cfg.capture_import.then_some(add_files);
     // Lines already there at mount (the restored previous session) are not unread.
@@ -540,21 +560,10 @@ pub fn connector_app(cfg: ConnectorAppConfig) -> Element {
     // context so EasyModeShell and ChatPanel can read it. `dispatch` (below) is
     // the ONLY writer.
     let flow = use_context_provider(|| Signal::new(AuthFlow::Restoring));
-    let session_expired =
-        use_memo(move || matches!(*flow.read(), AuthFlow::Failed { reauth: true, .. }));
 
-    // Single writer for `flow`. Plain Fn (no RefCell) — signals are Copy and
-    // use interior mutability. Rebind captured signals as mut inside the closure
-    // to keep the closure an Fn.
-    let dispatch = std::rc::Rc::new(move |ev: AuthEvent| {
-        let mut flow = flow;
-        let prev = flow.peek().clone();
-        let next = reduce(prev.clone(), ev.clone());
-        // Debug-level trace of every auth-flow transition — invaluable for
-        // diagnosing sign-in/logout issues; off unless RUST_LOG=debug.
-        tracing::debug!("[AUTHFLOW] {:?} --{:?}--> {:?}", prev, ev, next);
-        flow.set(next);
-    });
+    // Every auth event goes through here. Plain Fn (no RefCell): signals are Copy
+    // and use interior mutability.
+    let dispatch = std::rc::Rc::new(move |ev| apply_auth_event(flow, session_expired, ev));
 
     // download state
     let mut download_progress: Signal<Option<f64>> =
@@ -1678,5 +1687,49 @@ pub fn connector_app(cfg: ConnectorAppConfig) -> Element {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[component]
+    fn AuthHarness(start: AuthFlow, events: Vec<AuthEvent>) -> Element {
+        let flow = use_signal(|| start.clone());
+        let session_expired = use_signal(|| false);
+        use_hook(|| {
+            for event in events.clone() {
+                apply_auth_event(flow, session_expired, event);
+            }
+        });
+        rsx! { "{flow:?} expired={session_expired}" }
+    }
+
+    fn after(start: AuthFlow, events: &[AuthEvent]) -> String {
+        let events = events.to_vec();
+        let mut dom = VirtualDom::new_with_props(AuthHarness, AuthHarnessProps { start, events });
+        dom.rebuild_in_place();
+        dioxus_ssr::render(&dom)
+    }
+
+    // After a manual connect the flow stays where it was, so it cannot tell.
+    #[test]
+    fn an_expired_sign_in_is_noticed_when_the_flow_ignores_it() {
+        for start in [AuthFlow::AwaitingGesture, AuthFlow::Disconnected] {
+            let expired = after(start.clone(), &[AuthEvent::ChatAuthDead]);
+            assert_eq!(expired, format!("{start:?} expired=true"));
+            let again = after(start, &[AuthEvent::ChatAuthDead, AuthEvent::ChatReady]);
+            assert!(again.contains("expired=false"), "{again}");
+        }
+    }
+
+    #[test]
+    fn the_flow_still_follows_every_event() {
+        let flow = after(
+            AuthFlow::Connected { chat_ready: true },
+            &[AuthEvent::ChatAuthDead, AuthEvent::SignInRequested],
+        );
+        assert_eq!(flow, "SigningIn expired=true");
     }
 }

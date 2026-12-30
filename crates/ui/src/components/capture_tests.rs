@@ -29,7 +29,8 @@ async fn not_found() -> Result<(), String> {
 
 fn check(files: &[&str], status: ConnectorStatus) -> Result<(PathBuf, PathBuf), String> {
     let files = files.iter().map(PathBuf::from).collect();
-    check_files(files, &status, Some("/workspace".to_string()))
+    let session = check_session(&status, false);
+    check_files(files, session, Some("/workspace".to_string()))
 }
 
 #[test]
@@ -59,8 +60,16 @@ fn a_file_is_refused_while_not_connected() {
         check(&["a.pcap"], ConnectorStatus::Reconnecting),
         refused.clone()
     );
-    let no_workspace = check_files(vec!["a.pcap".into()], &ConnectorStatus::Registered, None);
+    let no_workspace = check_files(vec!["a.pcap".into()], Ok(()), None);
     assert_eq!(no_workspace, refused);
+}
+
+#[test]
+fn an_expired_sign_in_is_not_called_a_lost_connection() {
+    let expired = check_session(&ConnectorStatus::Registered, true);
+    assert_eq!(expired, Err(SIGN_IN_EXPIRED.to_string()));
+    let disconnected = check_session(&ConnectorStatus::Disconnected, true);
+    assert_eq!(disconnected, Err(NOT_CONNECTED.to_string()));
 }
 
 #[tokio::test]
@@ -72,7 +81,7 @@ async fn import_copies_the_capture_and_keeps_the_original() {
         workspace.path().into(),
         false,
         found(),
-        || true,
+        || Ok(()),
     )
     .await
     .unwrap();
@@ -81,7 +90,7 @@ async fn import_copies_the_capture_and_keeps_the_original() {
     assert_eq!(std::fs::read(&capture.path).unwrap(), PCAP);
     assert_eq!(std::fs::read(&source).unwrap(), PCAP);
 
-    let again = import(source, workspace.path().into(), false, found(), || true)
+    let again = import(source, workspace.path().into(), false, found(), || Ok(()))
         .await
         .unwrap();
     assert_ne!(again, capture);
@@ -96,19 +105,26 @@ async fn import_without_the_sandbox_needs_tshark_and_copies_nothing() {
         workspace.path().into(),
         false,
         not_found(),
-        || true,
+        || Ok(()),
     )
     .await;
     assert_eq!(refused, Err(TSHARK_MISSING.to_string()));
     assert_eq!(imports(workspace.path()), 0);
 
     // The sandbox installs it later, so it is not looked for yet.
-    let taken = import(source, workspace.path().into(), true, not_found(), || true).await;
+    let taken = import(
+        source,
+        workspace.path().into(),
+        true,
+        not_found(),
+        || Ok(()),
+    )
+    .await;
     assert!(taken.is_ok(), "{taken:?}");
 }
 
 #[tokio::test]
-async fn a_copy_that_finishes_after_a_disconnect_is_removed() {
+async fn a_copy_that_finishes_after_the_session_ended_is_removed() {
     let (from, workspace) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let source = capture_file(from.path(), "office.pcap");
     let refused = import(
@@ -116,10 +132,10 @@ async fn a_copy_that_finishes_after_a_disconnect_is_removed() {
         workspace.path().into(),
         false,
         found(),
-        || false,
+        || Err(SIGN_IN_EXPIRED.to_string()),
     )
     .await;
-    assert_eq!(refused, Err(NOT_CONNECTED.to_string()));
+    assert_eq!(refused, Err(SIGN_IN_EXPIRED.to_string()));
     assert_eq!(imports(workspace.path()), 0);
     assert!(source.exists());
 }
@@ -128,7 +144,7 @@ async fn a_copy_that_finishes_after_a_disconnect_is_removed() {
 async fn a_capture_without_an_extension_is_taken() {
     let (from, workspace) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let source = capture_file(from.path(), "office");
-    let taken = import(source, workspace.path().into(), false, found(), || true).await;
+    let taken = import(source, workspace.path().into(), false, found(), || Ok(())).await;
     assert!(taken.is_ok(), "{taken:?}");
 }
 
@@ -138,7 +154,7 @@ async fn import_names_the_accepted_formats_for_another_kind_of_file() {
     let text = from.path().join("notes.pcap");
     std::fs::write(&text, "these are notes").unwrap();
     for source in [text, from.path().to_path_buf()] {
-        let error = import(source, workspace.path().into(), false, found(), || true)
+        let error = import(source, workspace.path().into(), false, found(), || Ok(()))
             .await
             .unwrap_err();
         assert!(
@@ -160,7 +176,7 @@ async fn import_states_the_size_limit() {
     // Sparse, so it takes no disk space.
     file.set_len(pentest_core::capture_import::MAX_CAPTURE_BYTES + 1)
         .unwrap();
-    let error = import(source, workspace.path().into(), false, found(), || true)
+    let error = import(source, workspace.path().into(), false, found(), || Ok(()))
         .await
         .unwrap_err();
     assert!(error.contains("200 MB"), "{error}");
@@ -173,7 +189,7 @@ async fn import_reports_a_failed_copy() {
     let from = tempfile::tempdir().unwrap();
     let source = capture_file(from.path(), "office.pcap");
     // A file where the workspace should be makes every write fail.
-    let error = import(source.clone(), source, false, found(), || true)
+    let error = import(source.clone(), source, false, found(), || Ok(()))
         .await
         .unwrap_err();
     assert!(!error.is_empty());
@@ -198,24 +214,25 @@ fn copied(workspace: &Path) -> CaptureRequest {
 async fn an_agreed_capture_is_handed_over_and_kept() {
     let workspace = tempfile::tempdir().unwrap();
     let capture = copied(workspace.path());
-    let ready = make_ready(capture.clone(), true, found(), || true).await;
+    let ready = make_ready(capture.clone(), true, found(), || Ok(())).await;
     assert_eq!(ready, Ok(capture.clone()));
     assert!(capture.path.exists());
 }
 
 #[tokio::test]
-async fn a_failed_install_or_lost_connection_removes_the_copy() {
+async fn a_failed_install_or_ended_session_removes_the_copy() {
     let workspace = tempfile::tempdir().unwrap();
     let capture = copied(workspace.path());
-    let error = make_ready(capture.clone(), true, not_found(), || true)
+    let error = make_ready(capture.clone(), true, not_found(), || Ok(()))
         .await
         .unwrap_err();
     assert!(error.contains("no tshark here"), "{error}");
     assert!(!capture.path.exists());
 
     let capture = copied(workspace.path());
-    let refused = make_ready(capture.clone(), true, found(), || false).await;
-    assert_eq!(refused, Err(NOT_CONNECTED.to_string()));
+    let ended = || Err(SIGN_IN_EXPIRED.to_string());
+    let refused = make_ready(capture.clone(), true, found(), ended).await;
+    assert_eq!(refused, Err(SIGN_IN_EXPIRED.to_string()));
     assert!(!capture.path.exists());
 }
 
@@ -224,20 +241,26 @@ async fn a_copy_that_is_gone_is_not_handed_over() {
     let workspace = tempfile::tempdir().unwrap();
     let capture = copied(workspace.path());
     std::fs::remove_file(&capture.path).unwrap();
-    let refused = make_ready(capture, true, found(), || true).await;
+    let refused = make_ready(capture, true, found(), || Ok(())).await;
     assert_eq!(refused, Err(COPY_GONE.to_string()));
+}
+
+/// A capture whose copy Pick refuses to remove: its folder is a link to
+/// `elsewhere`.
+#[cfg(unix)]
+fn behind_a_link(workspace: &Path, elsewhere: &Path) -> CaptureRequest {
+    std::fs::create_dir(workspace.join("captures")).unwrap();
+    let folder = workspace.join(IMPORT_DIR);
+    std::os::unix::fs::symlink(elsewhere, &folder).unwrap();
+    request("office.pcap", folder.join("office.pcap"))
 }
 
 #[cfg(unix)]
 #[test]
 fn a_folder_that_became_a_link_keeps_its_files() {
-    let workspace = tempfile::tempdir().unwrap();
-    let elsewhere = tempfile::tempdir().unwrap();
+    let (workspace, elsewhere) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let not_the_copy = capture_file(elsewhere.path(), "office.pcap");
-    std::fs::create_dir(workspace.path().join("captures")).unwrap();
-    let folder = workspace.path().join(IMPORT_DIR);
-    std::os::unix::fs::symlink(elsewhere.path(), &folder).unwrap();
-    let capture = request("office.pcap", folder.join("office.pcap"));
+    let capture = behind_a_link(workspace.path(), elsewhere.path());
     let problem = remove_copy(&capture).unwrap_err();
     assert!(problem.contains("replaced by a link"), "{problem}");
     assert!(not_the_copy.exists());
@@ -399,10 +422,17 @@ fn cancel_removes_the_copy_and_hands_nothing_over() {
 #[test]
 fn a_waiting_capture_is_shown_and_can_be_cancelled() {
     let workspace = tempfile::tempdir().unwrap();
-    for start in [CaptureStage::Agreed, CaptureStage::Starting] {
+    for (start, line) in [
+        (
+            CaptureStage::Preparing as fn(CaptureRequest) -> CaptureStage,
+            PREPARING,
+        ),
+        (CaptureStage::Agreed, WAITING),
+        (CaptureStage::Starting, WAITING),
+    ] {
         let capture = copied(workspace.path());
         let dialog = Dialog::new(start(capture.clone()));
-        assert!(dialog.html().contains(WAITING), "{}", dialog.html());
+        assert!(dialog.html().contains(line), "{}", dialog.html());
         dialog.click(0);
         assert!(!capture.path.exists());
         assert_eq!(dialog.stage(), CaptureStage::Idle);
@@ -492,6 +522,19 @@ async fn a_disconnect_or_an_expired_session_drops_a_capture_that_waits() {
         assert_eq!(dialog.stage(), CaptureStage::Idle);
         assert!(!capture.path.exists());
     }
+}
+
+// The message may have gone out by then.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_copy_left_behind_while_sending_is_not_called_unanalyzed() {
+    let (workspace, elsewhere) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let capture = behind_a_link(workspace.path(), elsewhere.path());
+    let mut dialog = Dialog::new(CaptureStage::Sending(capture));
+    dialog.expire_session().await;
+    let html = dialog.html();
+    assert!(html.contains("could not remove its copy"), "{html}");
+    assert!(!html.to_lowercase().contains("not analyzed"), "{html}");
 }
 
 #[test]
@@ -694,20 +737,40 @@ fn a_drop_hands_every_file_over_only_while_active() {
 }
 
 #[component]
-fn AddHarness(files: Vec<PathBuf>, start: CaptureStage, status: ConnectorStatus) -> Element {
+fn AddHarness(
+    files: Vec<PathBuf>,
+    start: CaptureStage,
+    status: ConnectorStatus,
+    expired: bool,
+) -> Element {
     let stage = use_signal(|| start.clone());
     let status = use_signal(|| status.clone());
-    use_hook(|| add_capture(stage, files.clone(), status, Some("/workspace".into())));
+    let expired = use_signal(|| expired);
+    use_hook(|| {
+        add_capture(
+            stage,
+            files.clone(),
+            status,
+            expired,
+            Some("/workspace".into()),
+        )
+    });
     rsx! { "{stage:?}" }
 }
 
 /// The stage right after `add_capture`, before its copy task runs.
-fn stage_after_adding(files: &[&str], start: CaptureStage, status: ConnectorStatus) -> String {
+fn stage_after_adding(
+    files: &[&str],
+    start: CaptureStage,
+    status: ConnectorStatus,
+    expired: bool,
+) -> String {
     let files = files.iter().map(PathBuf::from).collect();
     let props = AddHarnessProps {
         files,
         start,
         status,
+        expired,
     };
     let mut dom = VirtualDom::new_with_props(AddHarness, props);
     dom.rebuild_in_place();
@@ -716,10 +779,13 @@ fn stage_after_adding(files: &[&str], start: CaptureStage, status: ConnectorStat
 
 #[test]
 fn adding_starts_a_copy_or_says_why_not() {
-    let add = |files: &[&str], status| stage_after_adding(files, CaptureStage::Idle, status);
+    let add = |files: &[&str], status| stage_after_adding(files, CaptureStage::Idle, status, false);
     assert!(add(&["a.pcap"], ConnectorStatus::Registered).contains("Copying"));
     assert!(add(&["a", "b"], ConnectorStatus::Registered).contains(ONE_AT_A_TIME));
     assert!(add(&["a.pcap"], ConnectorStatus::Disconnected).contains(NOT_CONNECTED));
+    let idle = CaptureStage::Idle;
+    let expired = stage_after_adding(&["a.pcap"], idle, ConnectorStatus::Registered, true);
+    assert!(expired.contains("sign-in expired"), "{expired}");
     // Closing the picker without a choice.
     assert_eq!(add(&[], ConnectorStatus::Registered), "Idle");
 }
@@ -728,6 +794,6 @@ fn adding_starts_a_copy_or_says_why_not() {
 fn a_second_capture_does_not_replace_one_that_waits() {
     let first = request("first.pcap", "/workspace/first.pcap");
     let waiting = CaptureStage::Agreed(first);
-    let after = stage_after_adding(&["b.pcap"], waiting, ConnectorStatus::Registered);
+    let after = stage_after_adding(&["b.pcap"], waiting, ConnectorStatus::Registered, false);
     assert!(after.contains("first.pcap"), "{after}");
 }

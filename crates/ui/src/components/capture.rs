@@ -20,13 +20,15 @@ use super::icons::Network;
 const ONE_AT_A_TIME: &str = "Pick analyzes one capture at a time. Add a single file.";
 const NOT_CONNECTED: &str =
     "Analyzing a capture needs a connection to Strike48. Connect Pick and add the capture again.";
+const SIGN_IN_EXPIRED: &str = "Your Strike48 sign-in expired. Sign in again, or disconnect and \
+    connect Pick, then add the capture again.";
 const COPY_GONE: &str = "Pick's copy of the capture is no longer there. Add the capture again.";
 const TSHARK_MISSING: &str = "Pick reads captures with tshark, which was not found on this \
     machine. Install Wireshark with its tshark command-line tool, then add the capture again.";
 const COPYING: &str = "Copying the capture...";
 const PREPARING: &str =
     "Getting tshark ready. The first time, Pick installs it, which can take a few minutes.";
-const WAITING: &str = "Waiting for the chat to start the analysis. It opens by itself.";
+const WAITING: &str = "Waiting for the chat to start the analysis.";
 const SENDING: &str = "Starting the analysis...";
 const STARTED: &str = "The analysis has started in a new chat.";
 const UNCONFIRMED: &str = "Pick could not confirm that the analysis started, but it may be \
@@ -78,7 +80,8 @@ pub enum CaptureStage {
     Sending(CaptureRequest),
     /// The first message went out. It waits here for the chat page to show it.
     Started(CaptureChat),
-    /// Nothing was sent.
+    /// Nothing was sent, or the connection or sign-in ended while the first
+    /// message was on its way and the copy could not be removed.
     Failed(String),
 }
 
@@ -88,12 +91,14 @@ pub fn add_capture(
     mut stage: Signal<CaptureStage>,
     files: Vec<PathBuf>,
     status: Signal<ConnectorStatus>,
+    session_expired: Signal<bool>,
     workspace: Option<String>,
 ) {
     if files.is_empty() || *stage.peek() != CaptureStage::Idle {
         return;
     }
-    let (source, workspace) = match check_files(files, &status.peek(), workspace) {
+    let session = move || check_session(&status.peek(), *session_expired.peek());
+    let (source, workspace) = match check_files(files, session(), workspace) {
         Ok(checked) => checked,
         Err(message) => {
             stage.set(CaptureStage::Failed(message));
@@ -103,8 +108,7 @@ pub fn add_capture(
     stage.set(CaptureStage::Copying);
     spawn(async move {
         let sandbox = pentest_platform::is_sandbox_enabled();
-        let connected = || *status.peek() == ConnectorStatus::Registered;
-        let imported = import(source, workspace, sandbox, locate_tshark(), connected).await;
+        let imported = import(source, workspace, sandbox, locate_tshark(), session).await;
         stage.set(after_import(imported));
     });
 }
@@ -117,31 +121,41 @@ fn after_import(imported: Result<CaptureRequest, String>) -> CaptureStage {
     }
 }
 
+/// A capture needs the connection and the chat sign-in.
+fn check_session(status: &ConnectorStatus, expired: bool) -> Result<(), String> {
+    if *status != ConnectorStatus::Registered {
+        Err(NOT_CONNECTED.to_string())
+    } else if expired {
+        Err(SIGN_IN_EXPIRED.to_string())
+    } else {
+        Ok(())
+    }
+}
+
 fn check_files(
     files: Vec<PathBuf>,
-    status: &ConnectorStatus,
+    session: Result<(), String>,
     workspace: Option<String>,
 ) -> Result<(PathBuf, PathBuf), String> {
     let [source] = <[PathBuf; 1]>::try_from(files).map_err(|_| ONE_AT_A_TIME.to_string())?;
+    session?;
     match workspace {
-        Some(workspace) if *status == ConnectorStatus::Registered && !workspace.is_empty() => {
-            Ok((source, workspace.into()))
-        }
+        Some(workspace) if !workspace.is_empty() => Ok((source, workspace.into())),
         _ => Err(NOT_CONNECTED.to_string()),
     }
 }
 
 /// Copy the capture into the workspace. Without the sandbox `tshark` has to be
 /// on the machine already, so a missing one is reported before anything is
-/// copied. The sandbox installs it after the user agrees. Disconnecting removes
-/// the copies that exist at that moment, so one that finishes later is removed
-/// here.
+/// copied. The sandbox installs it after the user agrees. A disconnect or an
+/// expired sign-in removes the copies that exist at that moment, so one that
+/// finishes later is removed here.
 async fn import(
     source: PathBuf,
     workspace: PathBuf,
     sandbox: bool,
     locate: impl Future<Output = Result<(), String>>,
-    connected: impl FnOnce() -> bool,
+    session: impl FnOnce() -> Result<(), String>,
 ) -> Result<CaptureRequest, String> {
     if !sandbox {
         locate.await.map_err(|error| {
@@ -152,10 +166,10 @@ async fn import(
     let capture = tokio::task::spawn_blocking(move || copy_into(&source, &workspace))
         .await
         .map_err(|error| format!("The capture could not be copied: {error}"))??;
-    if !connected() {
-        return Err(give_up(&capture, NOT_CONNECTED.to_string()));
+    match session() {
+        Ok(()) => Ok(capture),
+        Err(problem) => Err(give_up(&capture, problem)),
     }
-    Ok(capture)
 }
 
 fn copy_into(source: &Path, workspace: &Path) -> Result<CaptureRequest, String> {
@@ -185,7 +199,7 @@ async fn make_ready(
     capture: CaptureRequest,
     sandbox: bool,
     locate: impl Future<Output = Result<(), String>>,
-    connected: impl FnOnce() -> bool,
+    session: impl FnOnce() -> Result<(), String>,
 ) -> Result<CaptureRequest, String> {
     let located = if sandbox { locate.await } else { Ok(()) };
     let problem = if let Err(error) = located {
@@ -193,10 +207,8 @@ async fn make_ready(
             "Pick could not install tshark in its sandbox, so nothing was analyzed. \
              Check the internet connection and add the capture again. ({error})"
         )
-    } else if !connected() {
-        NOT_CONNECTED.to_string()
-    } else if let Err(gone) = check_copy(&capture) {
-        gone
+    } else if let Err(problem) = session().and_then(|()| check_copy(&capture)) {
+        problem
     } else {
         return Ok(capture);
     };
@@ -261,6 +273,10 @@ fn remove_copy(capture: &CaptureRequest) -> Result<(), String> {
 }
 
 async fn locate_tshark() -> Result<(), String> {
+    // Cancelling does not stop an install. The next capture waits for it
+    // instead of running the package manager a second time.
+    static LOCATING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = LOCATING.lock().await;
     let platform = pentest_platform::get_platform();
     pentest_tools::external::install::locate_tool(&platform, "tshark", "wireshark-cli")
         .await
@@ -276,7 +292,7 @@ pub fn CaptureDialog(
     stage: Signal<CaptureStage>,
     status: Signal<ConnectorStatus>,
     /// The chat sign-in expired. The connection itself can still be up.
-    session_expired: ReadSignal<bool>,
+    session_expired: Signal<bool>,
     open_chat: EventHandler<()>,
 ) -> Element {
     let mut withdraw = move |signed_out: bool| {
@@ -316,8 +332,8 @@ pub fn CaptureDialog(
         stage.set(CaptureStage::Preparing(capture.clone()));
         spawn(async move {
             let sandbox = pentest_platform::is_sandbox_enabled();
-            let connected = || *status.peek() == ConnectorStatus::Registered;
-            let ready = make_ready(capture.clone(), sandbox, locate_tshark(), connected).await;
+            let session = || check_session(&status.peek(), *session_expired.peek());
+            let ready = make_ready(capture.clone(), sandbox, locate_tshark(), session).await;
             finish_preparing(stage, capture, ready, || open_chat.call(()));
         });
     };
@@ -327,20 +343,22 @@ pub fn CaptureDialog(
         CaptureStage::Copying => rsx! {
             div { class: "capture-progress", role: "status", "{COPYING}" }
         },
-        CaptureStage::Preparing(_) => rsx! {
-            div { class: "capture-progress", role: "status", "{PREPARING}" }
-        },
-        CaptureStage::Agreed(_) | CaptureStage::Starting(_) => rsx! {
-            div { class: "capture-progress", role: "status",
-                span { "{WAITING}" }
-                Button {
-                    variant: ButtonVariant::Outline,
-                    size: ButtonSize::Small,
-                    on_click: cancel,
-                    "Cancel"
+        now
+        @ (CaptureStage::Preparing(_) | CaptureStage::Agreed(_) | CaptureStage::Starting(_)) => {
+            rsx! {
+                div { class: "capture-progress", role: "status",
+                    span {
+                        if matches!(now, CaptureStage::Preparing(_)) { "{PREPARING}" } else { "{WAITING}" }
+                    }
+                    Button {
+                        variant: ButtonVariant::Outline,
+                        size: ButtonSize::Small,
+                        on_click: cancel,
+                        "Cancel"
+                    }
                 }
             }
-        },
+        }
         CaptureStage::Sending(_) => rsx! {
             div { class: "capture-progress", role: "status", "{SENDING}" }
         },
@@ -411,7 +429,7 @@ pub fn CaptureDialog(
         CaptureStage::Failed(message) => rsx! {
             div { class: "alert-dialog-backdrop",
                 div { class: "alert-dialog", role: "alertdialog", aria_modal: "true",
-                    h2 { class: "alert-dialog-title", "Capture not analyzed" }
+                    h2 { class: "alert-dialog-title", "Problem with the capture" }
                     p { class: "alert-dialog-description capture-path", "{message}" }
                     div { class: "alert-dialog-actions",
                         Button {
