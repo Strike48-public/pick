@@ -499,6 +499,9 @@ pub fn CaptureDropArea(
     rsx! {
         div {
             class: "{class}",
+            // WebKitGTK sends no `dragover` until the pointer moves again, so
+            // a drop right after it enters an element needs this one accepted.
+            ondragenter: move |evt| evt.prevent_default(),
             ondragover: move |evt| {
                 evt.prevent_default();
                 if active && !*dragging.peek() {

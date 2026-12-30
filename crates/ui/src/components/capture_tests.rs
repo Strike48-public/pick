@@ -289,10 +289,13 @@ fn listeners(mutations: &Mutations, event: &str) -> Vec<ElementId> {
         .collect()
 }
 
-fn fire(dom: &VirtualDom, name: &str, id: ElementId, data: Box<dyn std::any::Any>) {
+/// Returns whether the page took the event over from the browser.
+fn fire(dom: &VirtualDom, name: &str, id: ElementId, data: Box<dyn std::any::Any>) -> bool {
     set_event_converter(Box::new(SerializedHtmlEventConverter));
     let data: Rc<dyn std::any::Any> = Rc::new(PlatformEventData::new(data));
-    dom.runtime().handle_event(name, Event::new(data, true), id);
+    let event = Event::new(data, true);
+    dom.runtime().handle_event(name, event.clone(), id);
+    !event.default_action_enabled()
 }
 
 type Seen<T> = Rc<RefCell<Vec<T>>>;
@@ -734,6 +737,21 @@ fn a_drop_hands_every_file_over_only_while_active() {
     let (during, dropped) = drop_on_area(false, &["/a/one.pcap"]);
     assert!(!during.contains("Drop a pcap"), "{during}");
     assert!(dropped.is_empty());
+}
+
+#[test]
+fn a_drag_is_accepted_as_soon_as_it_enters_an_element() {
+    let props = DropHarnessProps {
+        active: true,
+        dropped: Seen::default(),
+    };
+    let mut dom = VirtualDom::new_with_props(DropHarness, props);
+    let mutations = dom.rebuild_to_vec();
+    for event in ["dragenter", "dragover"] {
+        let area = listeners(&mutations, event);
+        assert_eq!(area.len(), 1, "no {event} listener");
+        assert!(fire(&dom, event, area[0], drag_data(&["/a/one.pcap"])));
+    }
 }
 
 #[component]
