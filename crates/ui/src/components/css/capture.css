@@ -1,0 +1,70 @@
+/* Adding a packet capture: card, drop hint, notice and progress line */
+
+.capture-card {
+    position: relative;
+    cursor: pointer;
+}
+
+/* Hidden from sight only, so the picker can be reached with the keyboard. */
+.capture-input {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    opacity: 0;
+}
+
+.capture-card:focus-within {
+    border-color: var(--primary);
+}
+
+.capture-drop-hint {
+    position: fixed;
+    inset: 12px;
+    z-index: 9000;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+    text-align: center;
+    font-weight: 600;
+    color: var(--foreground);
+    background: color-mix(in srgb, var(--background) 85%, transparent);
+    border: 2px dashed var(--primary);
+    border-radius: var(--radius);
+    /* The drop has to land on the page underneath. */
+    pointer-events: none;
+}
+
+.capture-notice {
+    max-height: 90vh;
+    overflow-y: auto;
+}
+
+.capture-notice ul {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding-left: 18px;
+}
+
+.capture-path {
+    overflow-wrap: anywhere;
+}
+
+.capture-progress {
+    position: fixed;
+    left: 12px;
+    right: 12px;
+    bottom: 12px;
+    z-index: 9000;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 12px 16px;
+    font-size: 0.875rem;
+    color: var(--foreground);
+    background: var(--card);
+    border: 1px solid var(--primary);
+    border-radius: var(--radius);
+}

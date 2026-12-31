@@ -42,8 +42,11 @@ mod auth;
 mod injections;
 pub mod llm_proxy;
 mod pick_connector;
+mod session;
 mod token_refresh;
 mod tools;
+
+pub use session::ConnectorSession;
 
 use crate::liveview_server::{start_liveview_server, LiveViewConfig, LiveViewHandle};
 use dashmap::DashMap;
@@ -1291,6 +1294,14 @@ impl LiveViewConnector {
         Ok(())
     }
 
+    /// Stop the LiveView server and wait until its address is free again.
+    pub(crate) async fn stop_liveview_server(&self) {
+        if let Some(handle) = &self.liveview_handle {
+            handle.shutdown();
+            handle.ended().await;
+        }
+    }
+
     /// Signal shutdown, remove the workspace and return what could not be
     /// removed.
     #[must_use = "the user has to be told about a file that was left behind"]
@@ -1538,25 +1549,28 @@ mod terminal_line_tests {
     }
 }
 
+/// `resolve_ott_tenant` reads and MUTATES process-global environment, and
+/// its tests steer `OttProvider` by overriding `HOME` (the SDK hardcodes
+/// `$HOME/.strike48/credentials` with no injection point). Tests in one
+/// binary share that process, so they must not overlap.
+///
+/// A test that creates a workspace takes this lock too: the workspace folder
+/// is looked up from `HOME` once to create it and again to remove it.
+///
+/// This is `tokio::sync::Mutex`, not `std::sync::Mutex`: the guard is held
+/// across the `.await` on `resolve_ott_tenant` (that await is exactly the
+/// window the env must stay stable through), which `clippy::await_holding_lock`
+/// correctly rejects for a blocking guard. The async mutex also has no
+/// poisoning to work around.
+#[cfg(test)]
+pub(crate) async fn env_lock() -> tokio::sync::MutexGuard<'static, ()> {
+    static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    ENV_LOCK.lock().await
+}
+
 #[cfg(test)]
 mod ott_tenant_tests {
     use super::*;
-
-    /// `resolve_ott_tenant` reads and MUTATES process-global environment, and
-    /// steers `OttProvider` by overriding `HOME` (the SDK hardcodes
-    /// `$HOME/.strike48/credentials` with no injection point). Tests in one
-    /// binary share that process, so they must not overlap.
-    ///
-    /// This is `tokio::sync::Mutex`, not `std::sync::Mutex`: the guard is held
-    /// across the `.await` on `resolve_ott_tenant` (that await is exactly the
-    /// window the env must stay stable through), which `clippy::await_holding_lock`
-    /// correctly rejects for a blocking guard. The async mutex also has no
-    /// poisoning to work around.
-    static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-    async fn env_lock() -> tokio::sync::MutexGuard<'static, ()> {
-        ENV_LOCK.lock().await
-    }
 
     /// Saves every variable this code path touches and restores it on Drop, so a
     /// failing assertion cannot leak state into the next test.
@@ -1600,7 +1614,7 @@ mod ott_tenant_tests {
         }
 
         fn set(&self, key: &str, value: &str) {
-            // SAFETY: all env access in these tests is serialized by ENV_LOCK,
+            // SAFETY: all env access in these tests is serialized by env_lock,
             // and the values are restored by Drop.
             unsafe { std::env::set_var(key, value) };
         }

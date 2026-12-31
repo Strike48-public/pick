@@ -2,7 +2,6 @@
 
 use dioxus::prelude::*;
 use pentest_core::matrix::{ChatClient, ConversationInfo, MatrixChatClient};
-use std::sync::Arc;
 
 use super::app_layout::ConversationRefresh;
 use super::chat_panel::format_relative_time;
@@ -11,6 +10,31 @@ use super::icons::{
     X,
 };
 use crate::text::truncate_chars;
+
+/// The conversations of the agent called `name`, newest first. `None` when they
+/// cannot be loaded.
+///
+/// Never lists every agent's conversations instead: opening one in the sidebar
+/// keeps the selected agent, and a follow-up in a capture chat must not reach an
+/// agent that can run commands.
+pub(super) async fn own_conversations(
+    client: &impl ChatClient,
+    name: &str,
+) -> Option<Vec<ConversationInfo>> {
+    let agents = client
+        .list_agents()
+        .await
+        .inspect_err(|e| tracing::warn!("Sidebar: failed to fetch agents: {e}"))
+        .ok()?;
+    let agent = agents.iter().find(|agent| agent.name == name)?;
+    let mut list = client
+        .list_conversations(Some(&agent.id))
+        .await
+        .inspect_err(|e| tracing::warn!("Sidebar: failed to fetch conversations: {e}"))
+        .ok()?;
+    list.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    Some(list)
+}
 
 /// Navigation pages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,23 +157,9 @@ pub fn Sidebar(
         spawn(async move {
             let mut client = MatrixChatClient::new(url);
             client.set_auth_token(token);
-            let client: Arc<dyn ChatClient> = Arc::new(client);
-            // Resolve the connector agent so we only show its conversations
             let cn = crate::session::get_connector_name();
-            let agent_id = match client.list_agents().await {
-                Ok(agents) => agents.iter().find(|a| a.name == cn).map(|a| a.id.clone()),
-                Err(e) => {
-                    tracing::warn!("Sidebar: failed to fetch agents: {e}");
-                    None
-                }
-            };
-            match client.list_conversations(agent_id.as_deref()).await {
-                Ok(mut list) => {
-                    // Sort by updated_at in reverse order (newest first)
-                    list.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-                    recent_convos.set(list);
-                }
-                Err(e) => tracing::warn!("Sidebar: failed to fetch conversations: {e}"),
+            if let Some(list) = own_conversations(&client, &cn).await {
+                recent_convos.set(list);
             }
         });
     });

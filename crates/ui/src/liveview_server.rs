@@ -117,6 +117,7 @@ pub struct LiveViewHandle {
     port: u16,
     /// IPC address the server is listening on.
     ipc_addr: Option<IpcAddr>,
+    task: tokio::task::JoinHandle<()>,
 }
 
 #[cfg(feature = "liveview")]
@@ -148,6 +149,14 @@ impl LiveViewHandle {
     /// Signal the server to shutdown
     pub fn shutdown(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
+    }
+
+    /// Wait until the server is gone. It removes its socket file last, and the
+    /// next server of this process listens on the same path.
+    pub async fn ended(&self) {
+        while !self.task.is_finished() {
+            tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
+        }
     }
 }
 
@@ -306,7 +315,7 @@ pub async fn start_liveview_server(
         tracing::info!("LiveView server listening on {}", addr);
 
         let addr_clone = addr.clone();
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             tracing::info!("LiveView server task started (IPC mode)");
             let server = axum::serve(listener, router.into_make_service());
 
@@ -335,6 +344,7 @@ pub async fn start_liveview_server(
             shutdown,
             port,
             ipc_addr: Some(addr),
+            task,
         });
     }
 
@@ -345,7 +355,7 @@ pub async fn start_liveview_server(
         tracing::info!("LiveView server listening on {}", addr);
 
         let addr_clone = addr.clone();
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             tracing::info!("LiveView server task started (IPC mode)");
             let server = axum::serve(listener, router.into_make_service());
 
@@ -374,6 +384,7 @@ pub async fn start_liveview_server(
             shutdown,
             port,
             ipc_addr: Some(addr),
+            task,
         });
     }
 
@@ -388,7 +399,7 @@ pub async fn start_liveview_server(
         let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
         tracing::info!("LiveView TCP server listening on {}", bind_addr);
 
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             tracing::info!("LiveView server task started (Android TCP mode)");
             let server = axum::serve(listener, router.into_make_service());
             tokio::select! {
@@ -415,6 +426,7 @@ pub async fn start_liveview_server(
             shutdown,
             port,
             ipc_addr: None,
+            task,
         });
     }
 
@@ -427,7 +439,7 @@ pub async fn start_liveview_server(
         tracing::info!("LiveView server listening on {}", addr);
 
         let addr_clone = addr.clone();
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             tracing::info!("LiveView server task started");
             let server = axum::serve(listener, router.into_make_service());
 
@@ -457,6 +469,7 @@ pub async fn start_liveview_server(
             shutdown,
             port,
             ipc_addr: Some(addr),
+            task,
         })
     }
 }
@@ -480,6 +493,7 @@ impl LiveViewHandle {
         false
     }
     pub fn shutdown(&self) {}
+    pub async fn ended(&self) {}
 }
 
 #[cfg(not(feature = "liveview"))]

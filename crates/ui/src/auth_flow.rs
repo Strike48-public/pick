@@ -124,6 +124,20 @@ pub fn reduce(state: AuthFlow, event: AuthEvent) -> AuthFlow {
     }
 }
 
+/// Whether the chat sign-in has expired, after `event` led to `flow`. `reduce`
+/// ignores [`AuthEvent::ChatAuthDead`] in some states, for example after a
+/// manual connect in expert mode, so `flow` alone does not tell.
+pub fn session_expired(was: bool, flow: &AuthFlow, event: &AuthEvent) -> bool {
+    match event {
+        AuthEvent::ChatAuthDead => true,
+        AuthEvent::TokenObtained
+        | AuthEvent::ChatReady
+        | AuthEvent::LoggedOut
+        | AuthEvent::Disconnected => false,
+        _ => was || matches!(flow, AuthFlow::Failed { reauth: true, .. }),
+    }
+}
+
 /// Whether the easy-mode "offline" overlay (sign-in / retry / change-server)
 /// should be shown, given the flow state and whether the change-server modal is
 /// open.
@@ -366,5 +380,31 @@ mod tests {
             assert!(!should_show_offline_screen(&flow, false), "{flow:?}");
             assert!(!should_show_offline_screen(&flow, true), "{flow:?}");
         }
+    }
+
+    #[test]
+    fn an_expired_session_lasts_until_a_new_sign_in_or_a_disconnect() {
+        let flow = AuthFlow::AwaitingGesture;
+        assert!(session_expired(false, &flow, &AuthEvent::ChatAuthDead));
+        for event in [
+            AuthEvent::TokenObtained,
+            AuthEvent::ChatReady,
+            AuthEvent::LoggedOut,
+            AuthEvent::Disconnected,
+        ] {
+            assert!(!session_expired(true, &flow, &event), "{event:?}");
+        }
+        // The connector can reconnect while the chat sign-in is still dead.
+        for event in [AuthEvent::ConnectorRegistered, AuthEvent::SignInRequested] {
+            assert!(session_expired(true, &flow, &event), "{event:?}");
+            assert!(!session_expired(false, &flow, &event), "{event:?}");
+        }
+    }
+
+    #[test]
+    fn a_failed_sign_in_counts_as_expired() {
+        let event = AuthEvent::TokenFailed("denied".to_string());
+        let failed = reduce(AuthFlow::SigningIn, event.clone());
+        assert!(session_expired(false, &failed, &event));
     }
 }

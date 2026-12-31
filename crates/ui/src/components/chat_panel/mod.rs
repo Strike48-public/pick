@@ -5,6 +5,7 @@
 //! Drag-to-resize on the left edge (mirroring the sidebar pattern).
 
 mod agent_selector;
+mod capture_agent;
 mod constants;
 mod history;
 mod input;
@@ -25,6 +26,7 @@ use std::sync::Arc;
 
 use super::app_layout::ConversationRefresh;
 use super::button::{Button, ButtonSize, ButtonVariant};
+use super::capture::CaptureStage;
 use agent_selector::ChatHeader;
 pub use agent_selector::{ChatHeaderActions, ChatHeaderCtx};
 use constants::*;
@@ -353,6 +355,9 @@ fn apply_validator_reply(
     }
 }
 
+const CAPTURE_STARTING: &str =
+    "Pick is opening the chat for your capture. Try again once it has opened.";
+
 /// Props for the ChatPanel component.
 #[derive(Props, Clone, PartialEq)]
 pub struct ChatPanelProps {
@@ -381,6 +386,10 @@ pub struct ChatPanelProps {
     /// sets — conflating them leaked easy-mode copy into the expert shell.
     #[props(default)]
     pub easy_mode: bool,
+    /// A packet capture in [`CaptureStage::Agreed`] opens a new conversation with
+    /// the capture agent, whichever agent is selected.
+    #[props(default)]
+    pub capture_stage: Option<Signal<CaptureStage>>,
     /// Mailbox to open a specific conversation by ID (set by sidebar recent conversations).
     #[props(default)]
     pub open_conversation_id: Option<Signal<Option<String>>>,
@@ -451,6 +460,7 @@ pub fn ChatPanel(props: ChatPanelProps) -> Element {
     // reset of the turn state, never by the stream. A Stop result is applied
     // only if the counter is unchanged since the press.
     let mut turn_seq = use_signal(|| 0u64);
+    let capture_starting = use_signal(|| false);
     let mut error_msg = use_signal(|| None::<String>);
     // Subtle inline notice driven by the stream applier — distinct from
     // `error_msg` (which renders the loud red banner for call-failures). Used for
@@ -586,14 +596,13 @@ pub fn ChatPanel(props: ChatPanelProps) -> Element {
                 return; // already loaded for this agent
             }
             last_loaded_agent.set(Some(agent_id.clone()));
+            // Opening a chat keeps the selected agent, so never offer another agent's.
+            conversation_list.set(Vec::new());
             let client = make_client();
             history_loading.set(true);
             spawn(async move {
                 match client.list_conversations(Some(&agent_id)).await {
-                    Ok(mut list) => {
-                        list.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-                        conversation_list.set(list);
-                    }
+                    Ok(list) => show_history_of(&agent_id, list, selected_agent, conversation_list),
                     Err(e) => tracing::warn!("Failed to load conversation list on select: {}", e),
                 }
                 history_loading.set(false);
@@ -1217,10 +1226,8 @@ pub fn ChatPanel(props: ChatPanelProps) -> Element {
                 history_loading.set(true);
                 spawn(async move {
                     match client.list_conversations(Some(&agent_id)).await {
-                        Ok(mut list) => {
-                            // Sort by updated_at in reverse order (newest first)
-                            list.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-                            conversation_list.set(list);
+                        Ok(list) => {
+                            show_history_of(&agent_id, list, selected_agent, conversation_list)
                         }
                         Err(e) => tracing::warn!("Failed to fetch conversation list: {}", e),
                     }
@@ -1370,6 +1377,55 @@ pub fn ChatPanel(props: ChatPanelProps) -> Element {
         }
     });
 
+    // Start the chat for an agreed capture, and show it once it has started. It
+    // never goes through `send_message`, which would hand it to the selected
+    // agent.
+    if let Some(stage) = props.capture_stage {
+        let make_client = make_client.clone();
+        let tenant_id = props.tenant_id.clone();
+        let panel = capture_agent::PanelSignals {
+            selected_agent,
+            agents,
+            conversation_id,
+            agent_conversations,
+            is_sending,
+            capture_starting,
+            send_mailbox: props.send_mailbox,
+        };
+        let start = move |capture| {
+            capture_agent::begin_capture_chat(
+                make_client(),
+                tenant_id.clone(),
+                crate::session::get_connector_name(),
+                capture,
+                stage,
+                capture_agent::START_LIMIT,
+            );
+        };
+        capture_agent::use_capture_chat(stage, panel, start, move |chat| {
+            if let Some(mut out) = props.selected_agent_out {
+                out.set(Some(chat.agent.id.clone()));
+            }
+            messages.set(Vec::new());
+            pending_validator_apply.set(None);
+            show_history.set(false);
+            error_msg.set(chat.unconfirmed.clone());
+            chat_notice.set(None);
+            turn_stopped.set(false);
+            turn_seq.with_mut(|n| *n = n.wrapping_add(1));
+            user_scrolled_up.set(false);
+            let confirmed = chat.unconfirmed.is_none();
+            agent_thinking.set(confirmed);
+            let status = if confirmed {
+                "Reading the capture..."
+            } else {
+                ""
+            };
+            agent_status_text.set(status.to_string());
+            notify_conversations_changed(refresh_convos);
+        });
+    }
+
     // Consume messages from the send mailbox.
     // Wrapped in use_effect so it only fires when the mailbox signal changes,
     // avoiding an infinite re-render loop when selected_agent is None or is_sending.
@@ -1450,10 +1506,8 @@ pub fn ChatPanel(props: ChatPanelProps) -> Element {
                 history_loading.set(true);
                 spawn(async move {
                     match client.list_conversations(Some(&agent_id)).await {
-                        Ok(mut list) => {
-                            // Sort by updated_at in reverse order (newest first)
-                            list.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-                            conversation_list.set(list);
+                        Ok(list) => {
+                            show_history_of(&agent_id, list, selected_agent, conversation_list)
                         }
                         Err(e) => tracing::warn!("Failed to refresh conversation list: {}", e),
                     }
@@ -1475,10 +1529,8 @@ pub fn ChatPanel(props: ChatPanelProps) -> Element {
                     history_loading.set(true);
                     spawn(async move {
                         match client.list_conversations(Some(&agent_id)).await {
-                            Ok(mut list) => {
-                                // Sort by updated_at in reverse order (newest first)
-                                list.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-                                conversation_list.set(list);
+                            Ok(list) => {
+                                show_history_of(&agent_id, list, selected_agent, conversation_list)
                             }
                             Err(e) => tracing::warn!("Failed to fetch conversation list: {}", e),
                         }
@@ -1503,9 +1555,8 @@ pub fn ChatPanel(props: ChatPanelProps) -> Element {
                 history_loading.set(true);
                 spawn(async move {
                     match client.list_conversations(Some(&agent_id)).await {
-                        Ok(mut list) => {
-                            list.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-                            conversation_list.set(list);
+                        Ok(list) => {
+                            show_history_of(&agent_id, list, selected_agent, conversation_list)
                         }
                         Err(e) => tracing::warn!("Failed to refresh conversation list: {}", e),
                     }
@@ -1532,6 +1583,10 @@ pub fn ChatPanel(props: ChatPanelProps) -> Element {
     let on_validate_findings = EventHandler::new({
         let make_client = make_client.clone();
         move |_: ()| {
+            if capture_starting() {
+                error_msg.set(Some(CAPTURE_STARTING.to_string()));
+                return;
+            }
             let scope = crate::session::active_evidence_scope();
             let snapshot = crate::session::evidence_snapshot_for(&scope);
             let engagement = pentest_core::orchestrator::EngagementInfo::new(
@@ -1684,6 +1739,10 @@ pub fn ChatPanel(props: ChatPanelProps) -> Element {
     let on_generate_report = EventHandler::new({
         let make_client = make_client.clone();
         move |_: ()| {
+            if capture_starting() {
+                error_msg.set(Some(CAPTURE_STARTING.to_string()));
+                return;
+            }
             // Gate the evidence graph before doing anything UI-visible.
             let snapshot = crate::session::evidence_snapshot();
             let engagement = pentest_core::orchestrator::EngagementInfo::new(
@@ -2147,6 +2206,27 @@ pub fn ChatPanel(props: ChatPanelProps) -> Element {
                 }
             }
         }
+    }
+}
+
+/// Show `list`, the chats of `agent_id`, newest first. It is dropped when
+/// another agent was selected while it loaded: opening a chat keeps the selected
+/// agent, and a follow-up in a capture chat must not reach an agent that can run
+/// commands.
+fn show_history_of(
+    agent_id: &str,
+    mut list: Vec<ConversationInfo>,
+    selected_agent: Signal<Option<AgentInfo>>,
+    mut conversation_list: Signal<Vec<ConversationInfo>>,
+) {
+    if selected_agent
+        .peek()
+        .as_ref()
+        .map(|agent| agent.id.as_str())
+        == Some(agent_id)
+    {
+        list.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        conversation_list.set(list);
     }
 }
 

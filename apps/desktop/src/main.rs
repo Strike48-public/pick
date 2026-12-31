@@ -13,6 +13,7 @@ const DESKTOP_CONFIG: ConnectorAppConfig = ConnectorAppConfig {
     shell_route_mode: ShellMode::Native,
     default_proot: true,
     remove_leftover_captures: true,
+    capture_import: true,
     start_liveview_server: true,
     inject_css: false,
     extra_init_messages: &[],

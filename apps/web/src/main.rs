@@ -81,6 +81,7 @@ const WEB_CONFIG: ConnectorAppConfig = ConnectorAppConfig {
     shell_route_mode: ShellMode::Native,
     default_proot: true,
     remove_leftover_captures: false,
+    capture_import: false,
     start_liveview_server: false,
     inject_css: false,
     extra_init_messages: &["Tools execute on the server machine."],

@@ -11,6 +11,7 @@ const MOBILE_CONFIG: ConnectorAppConfig = ConnectorAppConfig {
     shell_route_mode: ShellMode::Proot,
     default_proot: true,
     remove_leftover_captures: false,
+    capture_import: false,
     start_liveview_server: true,
     inject_css: true,
     extra_init_messages: &[],
