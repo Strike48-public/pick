@@ -22,7 +22,7 @@ const NOT_CONNECTED: &str =
     "Analyzing a capture needs a connection to Strike48. Connect Pick and add the capture again.";
 const SIGN_IN_EXPIRED: &str = "Your Strike48 sign-in expired. Sign in again, or disconnect and \
     connect Pick, then add the capture again.";
-const COPY_GONE: &str = "Pick's copy of the capture is no longer there. Add the capture again.";
+const COPY_GONE: &str = "Pick's copy of the capture is no longer there.";
 const TSHARK_MISSING: &str = "Pick reads captures with tshark, which was not found on this \
     machine. Install Wireshark with its tshark command-line tool, then add the capture again.";
 const COPYING: &str = "Copying the capture...";
@@ -207,7 +207,9 @@ async fn make_ready(
             "Pick could not install tshark in its sandbox, so nothing was analyzed. \
              Check the internet connection and add the capture again. ({error})"
         )
-    } else if let Err(problem) = session().and_then(|()| check_copy(&capture)) {
+    } else if let Err(problem) = session().and_then(|()| {
+        check_copy(&capture).map_err(|problem| format!("{problem} Add the capture again."))
+    }) {
         problem
     } else {
         return Ok(capture);

@@ -242,7 +242,7 @@ async fn a_copy_that_is_gone_is_not_handed_over() {
     let capture = copied(workspace.path());
     std::fs::remove_file(&capture.path).unwrap();
     let refused = make_ready(capture, true, found(), || Ok(())).await;
-    assert_eq!(refused, Err(COPY_GONE.to_string()));
+    assert_eq!(refused, Err(format!("{COPY_GONE} Add the capture again.")));
 }
 
 /// A capture whose copy Pick refuses to remove: its folder is a link to

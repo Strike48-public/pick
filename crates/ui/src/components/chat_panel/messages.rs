@@ -8,6 +8,7 @@ use pentest_core::matrix::{AgentInfo, ChatMessage, ConversationInfo};
 
 use super::super::scan_progress::{derive_scan_progress, is_scan_conversation, ScanProgressStrip};
 use super::agent_selector::SuggestedActions;
+use super::capture_agent::answered_without_reading;
 use super::next_steps::NextStepsActions;
 use super::render::render_message;
 
@@ -186,6 +187,18 @@ pub fn MessageList(props: MessageListProps) -> Element {
                                 let show_sender = prev_sender.as_ref() != Some(&msg.sender_name);
                                 prev_sender = Some(msg.sender_name.clone());
                                 render_message(msg, &mut expanded_tools, show_sender)
+                            }
+                        }
+                    }
+                }
+
+                if !agent_thinking() && answered_without_reading(&messages.read()) {
+                    div { class: "chat-notice chat-notice--error", role: "alert",
+                        span { class: "chat-notice__icon", "⚠" }
+                        div { class: "chat-notice__body",
+                            div { class: "chat-notice__title", "The agent did not read this capture" }
+                            div { class: "chat-notice__detail",
+                                "It answered without a tshark result, so do not rely on what it says about the file. Ask it to run tshark, or add the capture again."
                             }
                         }
                     }
