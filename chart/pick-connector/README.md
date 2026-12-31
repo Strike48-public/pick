@@ -8,7 +8,23 @@ helm install pick pick/pick-connector
 ```
 
 All settings are in [`values.yaml`](values.yaml). This page covers the ones
-that matter on upgrade.
+that matter for an in-cluster install and on upgrade.
+
+## Matrix in the same cluster
+
+A cluster service resolves to a private address, which Pick refuses by default.
+Its gRPC and HTTP ports usually differ too, so Pick cannot derive one from the
+other. Set all three:
+
+```yaml
+connector:
+  strikeUrl: grpc://studio-app.default.svc:50061
+  matrixApiUrl: http://studio-app.default.svc:4000
+  allowPrivateIps: true
+```
+
+`allowPrivateIps` also lets scan tools reach private and loopback targets. See
+the comment in `values.yaml` for what it relaxes.
 
 ## Command sandbox
 

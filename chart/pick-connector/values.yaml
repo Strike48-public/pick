@@ -13,6 +13,8 @@ fullnameOverride: ""
 # -- Strike48 connector settings
 connector:
   # gRPC endpoint, e.g. grpc://studio-app.default.svc:50061
+  # An in-cluster address like this one also needs allowPrivateIps=true, and
+  # matrixApiUrl when the HTTP API is on another host or port.
   strikeUrl: ""
   token: ""
   tenantId: ""
@@ -24,9 +26,16 @@ connector:
   tls: false
   # Skip TLS certificate verification
   tlsInsecure: false
-  # HTTP API URL for OTT registration (overrides server-provided URL)
+  # HTTP(S) URL of the Matrix API, for chat and, when strikeUrl is set, for
+  # registration after approval. When empty, Pick derives it from strikeUrl.
   # e.g. http://local-dev-studio-app.default.svc:4000
   matrixApiUrl: ""
+  # Let Pick connect to private (RFC 1918, IPv6 ULA) and loopback addresses,
+  # which it refuses by default. This also lets the scan tools that check their
+  # target address scan private and loopback targets. Link-local addresses,
+  # including cloud metadata (169.254.169.254), stay blocked. Pick logs a
+  # warning when this is on.
+  allowPrivateIps: false
 
 # -- StrikeHub IPC settings
 strikehub:
