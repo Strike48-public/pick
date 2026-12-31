@@ -33,6 +33,10 @@ jobs:
           chmod +x scripts/check-pii.test.sh
           scripts/check-pii.test.sh
 
+      # Also needs no secret: stub gh and sops stand in for dev-secrets.
+      - name: List-pull self-test (stub gh and sops)
+        run: bash scripts/get-pii-names.test.sh
+
       # GitHub does NOT pass repository secrets to workflows triggered by a
       # pull_request from a fork, so `PII_NAMES` is empty on every fork PR. A
       # hard failure there would permanently red-x external contributions for a

@@ -1,14 +1,25 @@
-# PII name list for scripts/check-pii.sh (LOCAL - do not commit the real one).
+# PII name list for scripts/check-pii.sh - OPTIONAL per-repo override.
 #
-# Copy this file to `.pii-names.local` and replace the placeholders with the
-# actual customer/tenant names that must never appear in public artifacts.
-# `.pii-names.local` is gitignored so the real names never enter the repo.
+# You normally do NOT need this file. Run `just pii-pull` once: it decrypts the
+# shared list from Strike48/dev-secrets (your SSH or age key must be a
+# recipient) into ${XDG_CONFIG_HOME:-~/.config}/strike48/pii-names, which
+# check-pii.sh reads in every Strike48 repo on the machine.
+#
+# A `.pii-names.local` at the repo root OVERRIDES that shared list for this
+# repo only, so create one only on purpose (copy this file and edit it). It is
+# gitignored so the real names never enter the repo.
 #
 # Format: one name per line. Blank lines and '#' comments are ignored.
-# Matching is case-insensitive and word-boundary anchored.
+# Matching is case-insensitive, whole-word and fixed-string (regex
+# metacharacters in a name are matched literally).
 #
-# In CI, the list is supplied instead via the $PII_NAMES secret/variable
-# (newline- or comma-separated) - see .github/workflows/pii-check.yml.
+# Only list CUSTOMER/TENANT names. Do NOT add your own org or product names
+# (Strike48, Devo): they appear throughout the repo legitimately, so banning
+# them would flag nearly every commit and PR. Prefer a distinctive full name
+# over a short token (e.g. "Acme Industries", not "AI").
+#
+# In CI, the list is supplied instead via the $PII_NAMES secret (newline- or
+# comma-separated) - see .github/workflows/pii-check.yml.
 
 example-customer-one
 example-customer-two

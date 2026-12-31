@@ -205,6 +205,40 @@ Include:
 - Real Strike48 instance URLs (use examples)
 - `.env` files (use `.env.example` templates)
 
+### Customer names (PII) hook
+
+Customer and tenant names must never reach this public repo. The git hooks in
+`.githooks/` (install with `scripts/install-hooks.sh`, or
+`git config core.hooksPath .githooks`) scan staged changes and commit messages
+with `scripts/check-pii.sh`. The banned-name list is secret, so it is not in
+the repo; fetch it once per machine:
+
+```bash
+just pii-pull   # or: scripts/get-pii-names.sh
+```
+
+This decrypts `secrets/pii/names.sops.yaml` from the internal
+`Strike48/dev-secrets` repo with `gh`, `sops` and `jq` (all on your PATH, and
+`gh` logged in with access to that repo). Your key must be a recipient of the
+file. An age identity you have configured (`SOPS_AGE_KEY_FILE`,
+`SOPS_AGE_KEY`, `SOPS_AGE_KEY_CMD`, `SOPS_AGE_SSH_PRIVATE_KEY_FILE`) is used
+as is. Otherwise the script uses `~/.ssh/id_ed25519`: most recipients are
+`ssh-to-age` conversions of that key, so install
+[`ssh-to-age`](https://github.com/Mic92/ssh-to-age) and the script derives the
+matching age identity from it. It writes the list to
+`${XDG_CONFIG_HOME:-~/.config}/strike48/pii-names` (mode 600) and never prints
+the names. Every Strike48 repo with these hooks reads that one
+file, so one pull covers them all; re-run it when the list changes.
+
+`check-pii.sh` takes the first list it finds: `$PII_NAMES`, then the file named
+by `$PII_NAMES_FILE`, then `.pii-names.local` at the repo root (an optional,
+gitignored per-repo override; delete an old copy to use the shared list), then
+the shared file. CI passes the list in the `PII_NAMES` secret.
+
+With no list, the hooks block every commit with "no PII name list available;
+run `just pii-pull`". Do not bypass them with `--no-verify`: fetch the list,
+or ask for dev-secrets access if `just pii-pull` fails.
+
 ### Gitleaks
 
 We use Gitleaks to scan for secrets. CI scans every pull request and push to
