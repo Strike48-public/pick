@@ -1,0 +1,12 @@
+# GitHub logins allowed to start a release (Actions -> Release -> Run workflow)
+# and to approve the apple-signing environment that holds the Apple signing
+# key. One login per line; '#' starts a comment.
+#
+# The release workflow reads this file from the default branch, so a change
+# takes effect only once it is merged. CODEOWNERS makes the people listed here
+# the reviewers of any change to it. When you add or remove a login, an admin
+# also updates the environment's reviewers to match:
+#   scripts/release/setup-apple-signing-environment.sh --apply
+# The release gate fails while a reviewer of the environment is not listed here.
+josh-devo
+edbonddevo
