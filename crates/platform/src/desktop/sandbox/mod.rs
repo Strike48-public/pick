@@ -800,9 +800,8 @@ mod tests {
         assert_eq!(confining(true, None), None);
     }
 
-    /// A stand-in rootfs that passes setup (`set_up` finds `bin/bash`,
-    /// `usr/bin/pacman` and the version marker) but holds no real programs:
-    /// the files are empty, so no command can run inside it.
+    /// A stand-in rootfs that passes for a complete one but holds no real
+    /// programs: the files have only headers, so no command can run inside it.
     fn stand_in_rootfs() -> (tempfile::TempDir, SandboxConfig) {
         let dir = tempfile::tempdir().expect("tempdir");
         let config = SandboxConfig {
@@ -810,11 +809,10 @@ mod tests {
             ..SandboxConfig::default()
         };
         let root = config.rootfs_dir();
-        for file in ["bin/bash", "bin/sh", "usr/bin/pacman", ".rootfs_version"] {
-            let path = root.join(file);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(&path, b"").unwrap();
+        for file in ["bin/bash", "bin/sh", "usr/bin/pacman", "usr/lib/libc.so.6"] {
+            rootfs::write_whole_elf(&root.join(file));
         }
+        std::fs::write(root.join(".rootfs_version"), "1\n").unwrap();
         (dir, config)
     }
 
