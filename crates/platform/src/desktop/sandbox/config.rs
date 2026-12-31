@@ -16,6 +16,21 @@ pub enum SandboxError {
     #[error("Rootfs setup failed: {0}")]
     RootfsSetupFailed(String),
 
+    /// A rootfs setup step ran past its time limit and was stopped.
+    #[error("Sandbox setup step '{step}' did not finish within {seconds}s and was stopped")]
+    SetupStepTimedOut { step: &'static str, seconds: u64 },
+
+    /// The rootfs is still being set up by a task that keeps running. A later
+    /// command works once it is done.
+    #[error(
+        "The sandbox is still being set up. The first start downloads and updates a Linux root filesystem, which can take several minutes. Try again in a few minutes.{}",
+        previous_failure(.last_failure)
+    )]
+    SettingUp {
+        /// Why the previous setup attempt in this process failed, if one did.
+        last_failure: Option<String>,
+    },
+
     /// IO error during sandbox operations
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
@@ -48,6 +63,13 @@ pub enum SandboxError {
     /// down the whole process's ability to dispatch sandbox commands.
     #[error("Sandbox manager state lock poisoned: {0}")]
     StateLockPoisoned(String),
+}
+
+fn previous_failure(last_failure: &Option<String>) -> String {
+    last_failure
+        .as_ref()
+        .map(|e| format!(" The previous setup attempt failed: {e}"))
+        .unwrap_or_default()
 }
 
 /// Result type for sandbox operations

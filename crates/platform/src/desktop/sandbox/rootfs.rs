@@ -4,15 +4,51 @@
 
 use super::arch;
 use super::config::{SandboxConfig, SandboxError, SandboxResult};
+use super::setup_step::{run_step, SetupStep, Stop};
+use crate::desktop::ChildOutput;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, MutexGuard};
 
 /// Global lock to prevent concurrent rootfs setup
-static SETUP_LOCK: tokio::sync::OnceCell<Mutex<()>> = tokio::sync::OnceCell::const_new();
+static SETUP_LOCK: Mutex<()> = Mutex::const_new(());
+
+// The time limits are for a step that hangs, not a slow one, so they are
+// generous. Setup fails when one is hit: the rootfs is not marked complete, and
+// the next attempt unpacks it again. Only SET_CAPABILITIES may fail, because
+// commands work without it.
+const EXTRACT: SetupStep = SetupStep {
+    name: "extract the root filesystem",
+    limit: Duration::from_secs(30 * 60),
+};
+const INIT_KEYRING: SetupStep = SetupStep {
+    name: "initialize the pacman keyring",
+    limit: Duration::from_secs(15 * 60),
+};
+const ADD_BLACKARCH: SetupStep = SetupStep {
+    name: "add the BlackArch repository",
+    limit: Duration::from_secs(15 * 60),
+};
+const REFRESH_KEYRING: SetupStep = SetupStep {
+    name: "refresh archlinux-keyring",
+    limit: Duration::from_secs(15 * 60),
+};
+const SYSTEM_UPDATE: SetupStep = SetupStep {
+    name: "update the system packages",
+    limit: Duration::from_secs(90 * 60),
+};
+const SYNC_DATABASES: SetupStep = SetupStep {
+    name: "sync the package databases",
+    limit: Duration::from_secs(15 * 60),
+};
+const SET_CAPABILITIES: SetupStep = SetupStep {
+    name: "set tool capabilities",
+    limit: Duration::from_secs(5 * 60),
+};
 
 /// Replace a symlink at `<rootfs>/etc/resolv.conf` with an empty regular file.
 ///
@@ -128,12 +164,61 @@ fn extracted_subdir_for(aarch64: bool) -> Option<&'static str> {
 /// Rootfs manager for BlackArch environment
 pub struct RootfsManager {
     config: SandboxConfig,
+    /// Why the last setup attempt failed; `None` before one and after a success.
+    last_failure: Arc<std::sync::Mutex<Option<String>>>,
+}
+
+/// Run `work` in its own task and wait for it, holding `lock` until the work
+/// ends. Dropping the returned future (a cancelled tool call) stops the wait,
+/// not the work.
+async fn run_detached<F>(lock: MutexGuard<'static, ()>, work: F) -> SandboxResult<()>
+where
+    F: std::future::Future<Output = SandboxResult<()>> + Send + 'static,
+{
+    tokio::spawn(async move {
+        let _lock = lock;
+        work.await
+    })
+    .await
+    .unwrap_or_else(|e| {
+        Err(SandboxError::RootfsSetupFailed(format!(
+            "the setup task stopped: {e}"
+        )))
+    })
+}
+
+/// The stdout of a backend attempt that worked, or `None` to try the next
+/// backend. A time limit is an error instead: the step hung, and it would hang
+/// on the next backend too.
+fn succeeded(attempt: SandboxResult<ChildOutput>) -> SandboxResult<Option<String>> {
+    match attempt {
+        Ok(output) if output.exit_code == 0 => Ok(Some(output.stdout)),
+        Err(e @ SandboxError::SetupStepTimedOut { .. }) => Err(e),
+        _ => Ok(None),
+    }
 }
 
 impl RootfsManager {
     /// Create a new rootfs manager
     pub fn new(config: SandboxConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            last_failure: Arc::default(),
+        }
+    }
+
+    /// Why the last setup attempt failed, if it did.
+    pub(super) fn last_failure(&self) -> Option<String> {
+        self.last_failure
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Hold the setup lock, as a running setup does.
+    #[cfg(test)]
+    pub(super) async fn hold_setup_lock_for_test() -> MutexGuard<'static, ()> {
+        SETUP_LOCK.lock().await
     }
 
     /// Check if the rootfs is ready
@@ -157,7 +242,11 @@ impl RootfsManager {
         true
     }
 
-    /// Ensure the rootfs is set up and ready
+    /// Ensure the rootfs is set up and ready.
+    ///
+    /// Setup runs in its own task, so it goes on when this future is dropped.
+    /// Waiting for a setup that another caller started has no such effect: a
+    /// dropped waiter leaves nothing behind.
     pub async fn ensure_rootfs(&self) -> SandboxResult<PathBuf> {
         let rootfs = self.config.rootfs_dir();
 
@@ -168,8 +257,7 @@ impl RootfsManager {
         }
 
         // Acquire global lock to prevent concurrent setup
-        let lock = SETUP_LOCK.get_or_init(|| async { Mutex::new(()) }).await;
-        let _guard = lock.lock().await;
+        let lock = SETUP_LOCK.lock().await;
 
         // Double-check after acquiring lock (another caller may have finished setup)
         if self.is_ready() {
@@ -177,6 +265,31 @@ impl RootfsManager {
             return Ok(rootfs);
         }
 
+        let setup = Self {
+            config: self.config.clone(),
+            last_failure: self.last_failure.clone(),
+        };
+        run_detached(lock, async move {
+            let result = setup.set_up().await;
+            // Logged here because the caller may have stopped waiting.
+            if let Err(e) = &result {
+                tracing::error!("Sandbox rootfs setup failed: {e}");
+            }
+            *setup
+                .last_failure
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                result.as_ref().err().map(ToString::to_string);
+            result
+        })
+        .await?;
+        Ok(rootfs)
+    }
+
+    /// Download, unpack and update the rootfs, then mark it complete. The
+    /// caller holds [`SETUP_LOCK`].
+    async fn set_up(&self) -> SandboxResult<()> {
+        let rootfs = self.config.rootfs_dir();
         tracing::info!("Setting up BlackArch rootfs at {}", rootfs.display());
 
         // Create data directory
@@ -234,7 +347,7 @@ impl RootfsManager {
 
         tracing::info!("BlackArch rootfs setup complete");
 
-        Ok(rootfs)
+        Ok(())
     }
 
     /// Recursively delete `path`, first making the whole tree writable.
@@ -319,28 +432,31 @@ impl RootfsManager {
                 )
                 .await?;
             }
+            // Unpack into an empty dir. A setup that was stopped can leave a
+            // pacman lock (var/lib/pacman/db.lck) that the archive does not
+            // replace; every pacman step would then fail and only warn, and the
+            // half-updated rootfs would be marked complete.
+            Self::force_remove_dir_all(rootfs);
+            tokio::fs::create_dir_all(rootfs).await?;
             tracing::info!("Extracting ALARM rootfs...");
             // --delay-directory-restore: see the x86_64 branch below — ALARM
             // packs the same read-only cadir, so defer dir-perm restore or the
             // symlinks inside it fail to extract.
-            let status = Command::new("tar")
-                .args([
-                    "--delay-directory-restore",
-                    "-xzf",
-                    &tarball_path.to_string_lossy(),
-                    "-C",
-                    &rootfs.to_string_lossy(),
-                    "--no-same-owner",
-                ])
-                .status()
-                .await
-                .map_err(|e| {
-                    SandboxError::RootfsSetupFailed(format!("Failed to extract ALARM rootfs: {e}"))
-                })?;
-            if !status.success() {
+            let mut tar = Command::new("tar");
+            tar.args([
+                "--delay-directory-restore",
+                "-xzf",
+                &tarball_path.to_string_lossy(),
+                "-C",
+                &rootfs.to_string_lossy(),
+                "--no-same-owner",
+            ]);
+            let output = extract(&mut tar).await?;
+            if output.exit_code != 0 {
                 tracing::warn!(
-                    "ALARM tar extraction exit code {} (usually harmless symlink perms)",
-                    status.code().unwrap_or(-1)
+                    "ALARM tar extraction exit code {} (usually harmless symlink perms): {}",
+                    output.exit_code,
+                    output.stderr.trim()
                 );
             }
             tokio::fs::remove_file(&tarball_path).await.ok();
@@ -403,30 +519,18 @@ impl RootfsManager {
         // after contents are written (reproduced on the 2024.01.01 bootstrap
         // cut this path downloads).
         let tarball_str = tarball_path.to_string_lossy();
-        let extract_result = Command::new("tar")
-            .args([
-                "--delay-directory-restore",
-                "-xaf",
-                &tarball_str,
-                "-C",
-                &self.config.data_dir.to_string_lossy(),
-                "--no-same-owner",
-            ])
-            .status()
-            .await;
-
-        match extract_result {
-            Ok(status) => {
-                if !status.success() {
-                    tracing::warn!("Tar extraction completed with warnings (exit code {}), this is usually due to permission issues with symlinks that don't affect functionality", status.code().unwrap_or(-1));
-                }
-            }
-            Err(e) => {
-                return Err(SandboxError::RootfsSetupFailed(format!(
-                    "Failed to extract rootfs: {}",
-                    e
-                )));
-            }
+        let mut tar = Command::new("tar");
+        tar.args([
+            "--delay-directory-restore",
+            "-xaf",
+            &tarball_str,
+            "-C",
+            &self.config.data_dir.to_string_lossy(),
+            "--no-same-owner",
+        ]);
+        let output = extract(&mut tar).await?;
+        if output.exit_code != 0 {
+            tracing::warn!("Tar extraction completed with warnings (exit code {}), this is usually due to permission issues with symlinks that don't affect functionality: {}", output.exit_code, output.stderr.trim());
         }
 
         // The archive packs its dirs (including the `root.x86_64` root itself)
@@ -488,10 +592,14 @@ impl RootfsManager {
             arch::pacman_keyring()
         );
 
-        match self.run_in_rootfs(rootfs, &init_script, Binds::None).await {
+        match self
+            .run_in_rootfs(rootfs, INIT_KEYRING, &init_script, Binds::None)
+            .await
+        {
             Ok(output) => {
                 tracing::info!("Pacman keyring initialized successfully: {}", output.trim());
             }
+            Err(e @ SandboxError::SetupStepTimedOut { .. }) => return Err(e),
             Err(e) => {
                 tracing::warn!("Pacman keyring initialization had errors: {}", e);
                 // Try to continue anyway - some errors might be non-fatal
@@ -531,12 +639,13 @@ set -e
 "#;
 
         match self
-            .run_in_rootfs(rootfs, strap_script, Binds::Resolv)
+            .run_in_rootfs(rootfs, ADD_BLACKARCH, strap_script, Binds::Resolv)
             .await
         {
             Ok(output) => {
                 tracing::info!("BlackArch strap.sh completed: {}", output.trim());
             }
+            Err(e @ SandboxError::SetupStepTimedOut { .. }) => return Err(e),
             Err(e) => {
                 tracing::warn!(
                     "BlackArch strap.sh failed: {}, falling back to manual config",
@@ -627,12 +736,15 @@ set -e
         tracing::info!("Refreshing archlinux-keyring before the initial upgrade...");
 
         let script = "pacman -Sy archlinux-keyring --noconfirm";
-        let result = self.run_in_rootfs(rootfs, script, Binds::Full).await;
+        let result = self
+            .run_in_rootfs(rootfs, REFRESH_KEYRING, script, Binds::Full)
+            .await;
 
         match result {
             Ok(output) => {
                 tracing::info!("Keyring refresh completed: {}", output.trim());
             }
+            Err(e @ SandboxError::SetupStepTimedOut { .. }) => return Err(e),
             Err(e) => {
                 tracing::warn!("Keyring refresh failed (continuing): {e}");
             }
@@ -653,12 +765,15 @@ set -e
 
         tracing::info!("Running system update inside rootfs (this may take several minutes)...");
 
-        let result = self.run_in_rootfs(rootfs, update_script, Binds::Full).await;
+        let result = self
+            .run_in_rootfs(rootfs, SYSTEM_UPDATE, update_script, Binds::Full)
+            .await;
 
         match result {
             Ok(output) => {
                 tracing::info!("System update completed: {}", output.trim());
             }
+            Err(e @ SandboxError::SetupStepTimedOut { .. }) => return Err(e),
             Err(e) => {
                 tracing::warn!("System update had errors: {}, but continuing", e);
                 // Don't fail here - the update might have partially succeeded
@@ -678,12 +793,15 @@ set -e
 
         tracing::info!("Syncing package databases...");
 
-        let result = self.run_in_rootfs(rootfs, sync_script, Binds::Full).await;
+        let result = self
+            .run_in_rootfs(rootfs, SYNC_DATABASES, sync_script, Binds::Full)
+            .await;
 
         match result {
             Ok(output) => {
                 tracing::info!("Pacman database sync completed: {}", output.trim());
             }
+            Err(e @ SandboxError::SetupStepTimedOut { .. }) => return Err(e),
             Err(e) => {
                 tracing::warn!("Pacman sync had errors: {}, but continuing", e);
                 // Don't fail here - the directories might have been created
@@ -709,7 +827,10 @@ for tool in $TOOLS; do
 done
         "#;
 
-        match self.run_in_rootfs(rootfs, script, Binds::None).await {
+        match self
+            .run_in_rootfs(rootfs, SET_CAPABILITIES, script, Binds::None)
+            .await
+        {
             Ok(output) => {
                 tracing::info!("Capability setup output: {}", output.trim());
             }
@@ -722,94 +843,54 @@ done
         Ok(())
     }
 
-    /// Run a command inside the rootfs (using arch-chroot, chroot, proot, or bwrap)
+    /// Run a setup step's script inside the rootfs, on the first of
+    /// arch-chroot, chroot, proot and bwrap where it exits 0. A step that hits
+    /// its time limit is an error, not a reason to try the next one.
     async fn run_in_rootfs(
         &self,
         rootfs: &Path,
+        step: SetupStep,
         script: &str,
         binds: Binds,
     ) -> SandboxResult<String> {
-        // Try arch-chroot first (requires root or arch-install-scripts)
-        let output = Command::new("arch-chroot")
-            .args([rootfs.to_string_lossy().as_ref(), "/bin/bash", "-c", script])
-            .output()
-            .await;
+        let root = rootfs.to_string_lossy();
 
-        if let Ok(output) = output {
-            if output.status.success() {
-                return Ok(String::from_utf8_lossy(&output.stdout).to_string());
-            }
+        // Try arch-chroot first (requires root or arch-install-scripts). It
+        // mounts /proc, /sys and the host's /dev inside the rootfs and unmounts
+        // them when it exits, which it cannot do when it is killed at the time
+        // limit. In its own mount namespace the mounts go away with it, so the
+        // next attempt never deletes a rootfs that has the host's /dev in it.
+        let mut arch_chroot = Command::new("unshare");
+        arch_chroot.args(["--mount", "arch-chroot", &root, "/bin/bash", "-c", script]);
+        if let Some(stdout) = succeeded(run_step(&mut arch_chroot, step, Stop::KillGroup).await)? {
+            return Ok(stdout);
         }
 
         // Try chroot (requires root)
-        let output = Command::new("chroot")
-            .args([rootfs.to_string_lossy().as_ref(), "/bin/bash", "-c", script])
-            .output()
-            .await;
-
-        if let Ok(output) = output {
-            if output.status.success() {
-                return Ok(String::from_utf8_lossy(&output.stdout).to_string());
-            }
+        let mut chroot = Command::new("chroot");
+        chroot.args([&root, "/bin/bash", "-c", script]);
+        if let Some(stdout) = succeeded(run_step(&mut chroot, step, Stop::KillGroup).await)? {
+            return Ok(stdout);
         }
 
         // Try proot (works without root, good for pacman operations)
-        if let Ok(proot_path) = super::proot::ProotExecutor::ensure_proot(&self.config).await {
+        if let Ok((proot, kill_on_exit)) =
+            super::proot::ProotExecutor::proot_for_setup(&self.config).await
+        {
             tracing::info!("Using proot for rootfs command execution");
-            let output = Command::new(&proot_path)
-                .args(
-                    [
-                        "-0", // Fake root privileges
-                        "-r",
-                        rootfs.to_string_lossy().as_ref(),
-                    ]
-                    .into_iter()
-                    // Bind the pieces the step needs from the host: pacman's
-                    // commit reads /etc/mtab -> /proc, and every mirror fetch
-                    // needs DNS (the bootstrap ships a comment-only
-                    // resolv.conf). See Binds for why gpg/keygen steps get
-                    // nothing.
-                    .chain(match binds {
-                        Binds::None => vec![],
-                        Binds::Resolv => vec!["-b", "/etc/resolv.conf"],
-                        Binds::Full => vec!["-b", "/proc", "-b", "/dev", "-b", "/etc/resolv.conf"],
-                    })
-                    .chain([
-                        "-w",
-                        "/root",
-                        // Fixed guest PATH: without this the guest inherits the
-                        // host's PATH, which on hosts like NixOS points at
-                        // store paths that do not exist inside the rootfs —
-                        // every pacman invocation then fails "command not
-                        // found" and the (tolerated-failure) first-boot steps
-                        // silently skip.
-                        "/usr/bin/env",
-                        "-i",
-                        "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-                        "HOME=/root",
-                        // -i: a clean environment. Inheriting host vars like
-                        // LD_LIBRARY_PATH into a foreign rootfs makes the
-                        // guest's own binaries load the host's libraries
-                        // (gpg-agent hung forever on a NixOS host until
-                        // this was cleared).
-                        "/bin/bash",
-                        "-c",
-                        script,
-                    ])
-                    .collect::<Vec<_>>(),
-                )
-                .output()
-                .await;
-
-            if let Ok(output) = output {
-                if output.status.success() {
-                    return Ok(String::from_utf8_lossy(&output.stdout).to_string());
-                } else {
-                    let stderr = String::from_utf8_lossy(&output.stderr);
-                    let stdout = String::from_utf8_lossy(&output.stdout);
-                    tracing::warn!("proot command failed: stdout={}, stderr={}", stdout, stderr);
-                    // Continue to try bwrap
+            let mut command = proot_command(&proot, kill_on_exit, rootfs, script, binds);
+            let attempt = run_step(&mut command, step, Stop::QuitFirst).await;
+            if let Ok(output) = &attempt {
+                if output.exit_code != 0 {
+                    tracing::warn!(
+                        "proot command failed: stdout={}, stderr={}",
+                        output.stdout,
+                        output.stderr
+                    );
                 }
+            }
+            if let Some(stdout) = succeeded(attempt)? {
+                return Ok(stdout);
             }
         }
 
@@ -823,43 +904,46 @@ done
             script
         );
 
-        let output = Command::new("bwrap")
-            .args([
-                "--bind",
-                &rootfs_str,
-                "/",
-                "--dev",
-                "/dev",
-                "--proc",
-                "/proc",
-                "--tmpfs",
-                "/tmp",
-                "--ro-bind",
-                "/etc/resolv.conf",
-                "/etc/resolv.conf",
-                "--unshare-user",
-                "--uid",
-                "0",
-                "--gid",
-                "0",
-                "--share-net",
-                "--die-with-parent",
-                "/usr/bin/bash",
-                "-c",
-                &wrapped_script,
-            ])
-            .output()
+        let mut bwrap = Command::new("bwrap");
+        bwrap.args([
+            "--bind",
+            &rootfs_str,
+            "/",
+            "--dev",
+            "/dev",
+            "--proc",
+            "/proc",
+            "--tmpfs",
+            "/tmp",
+            "--ro-bind",
+            "/etc/resolv.conf",
+            "/etc/resolv.conf",
+            "--unshare-user",
+            "--uid",
+            "0",
+            "--gid",
+            "0",
+            "--share-net",
+            "--die-with-parent",
+            "/usr/bin/bash",
+            "-c",
+            &wrapped_script,
+        ]);
+        let output = run_step(&mut bwrap, step, Stop::KillGroup)
             .await
-            .map_err(|e| SandboxError::RootfsSetupFailed(format!("Failed to run bwrap: {}", e)))?;
+            .map_err(|e| match e {
+                SandboxError::Io(e) => {
+                    SandboxError::RootfsSetupFailed(format!("Failed to run bwrap: {e}"))
+                }
+                e => e,
+            })?;
 
-        if output.status.success() {
-            Ok(String::from_utf8_lossy(&output.stdout).to_string())
+        if output.exit_code == 0 {
+            Ok(output.stdout)
         } else {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let stdout = String::from_utf8_lossy(&output.stdout);
             Err(SandboxError::RootfsSetupFailed(format!(
                 "bwrap command failed: stdout={}, stderr={}",
-                stdout, stderr
+                output.stdout, output.stderr
             )))
         }
     }
@@ -903,10 +987,16 @@ done
             .connect_timeout(CONNECT_TIMEOUT)
             .build()
             .map_err(|e| SandboxError::Download(e.to_string()))?;
-        let response =
-            client.get(url).send().await.map_err(|e| {
-                SandboxError::Download(format!("Failed to download {}: {}", url, e))
-            })?;
+        let response = tokio::time::timeout(CHUNK_IDLE_TIMEOUT, client.get(url).send())
+            .await
+            .map_err(|_| {
+                SandboxError::Download(format!(
+                    "no response within {}s: {}",
+                    CHUNK_IDLE_TIMEOUT.as_secs(),
+                    url
+                ))
+            })?
+            .map_err(|e| SandboxError::Download(format!("Failed to download {}: {}", url, e)))?;
 
         if !response.status().is_success() {
             return Err(SandboxError::Download(format!(
@@ -973,6 +1063,66 @@ done
 
         Ok(())
     }
+}
+
+/// Run the `tar` command that unpacks the root filesystem.
+async fn extract(tar: &mut Command) -> SandboxResult<ChildOutput> {
+    run_step(tar, EXTRACT, Stop::KillGroup)
+        .await
+        .map_err(|e| match e {
+            SandboxError::Io(e) => {
+                SandboxError::RootfsSetupFailed(format!("Failed to extract rootfs: {e}"))
+            }
+            e => e,
+        })
+}
+
+/// The proot command line for a setup step.
+fn proot_command(
+    proot: &Path,
+    kill_on_exit: bool,
+    rootfs: &Path,
+    script: &str,
+    binds: Binds,
+) -> Command {
+    let mut command = Command::new(proot);
+    // End the step when its script ends. proot otherwise waits for every
+    // process the script left behind, such as the gpg-agent that pacman-key
+    // starts, and that one never exits (pick#719).
+    if kill_on_exit {
+        command.arg("--kill-on-exit");
+    }
+    command.arg("-0"); // Fake root privileges
+    command.arg("-r").arg(rootfs);
+    // Bind the pieces the step needs from the host: pacman's commit reads
+    // /etc/mtab -> /proc, and every mirror fetch needs DNS (the bootstrap ships
+    // a comment-only resolv.conf). See Binds for why gpg/keygen steps get
+    // nothing.
+    command.args(match binds {
+        Binds::None => &[][..],
+        Binds::Resolv => &["-b", "/etc/resolv.conf"][..],
+        Binds::Full => &["-b", "/proc", "-b", "/dev", "-b", "/etc/resolv.conf"][..],
+    });
+    command.args([
+        "-w",
+        "/root",
+        // Fixed guest PATH: without this the guest inherits the host's PATH,
+        // which on hosts like NixOS points at store paths that do not exist
+        // inside the rootfs - every pacman invocation then fails "command not
+        // found" and the (tolerated-failure) first-boot steps silently skip.
+        "/usr/bin/env",
+        // -i: a clean environment. Inheriting host vars like LD_LIBRARY_PATH
+        // into a foreign rootfs makes the guest's own binaries load the host's
+        // libraries (gpg-agent hung forever on a NixOS host until this was
+        // cleared).
+        "-i",
+        "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        "HOME=/root",
+        "/bin/bash",
+        "-c",
+        script,
+    ]);
+    command
 }
 
 /// Lowercase hex SHA-256 of `bytes`.
@@ -1049,6 +1199,164 @@ pub(super) async fn usable_cache(path: &Path, pin: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn args(command: &Command) -> Vec<String> {
+        command
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    /// proot treats what follows the first non-option as the guest command, so
+    /// the flag has to come first.
+    #[test]
+    fn setup_steps_end_proot_with_their_script() {
+        let build = |kill_on_exit| {
+            args(&proot_command(
+                Path::new("proot"),
+                kill_on_exit,
+                Path::new("/rootfs"),
+                "true",
+                Binds::Resolv,
+            ))
+        };
+
+        assert_eq!(build(true)[0], "--kill-on-exit");
+        assert_eq!(build(true)[1..], build(false));
+        assert!(!build(false).contains(&"--kill-on-exit".to_string()));
+    }
+
+    #[test]
+    fn only_a_time_limit_stops_the_search_for_a_working_backend() {
+        let exited = |exit_code| {
+            Ok(ChildOutput {
+                stdout: "out".to_string(),
+                stderr: String::new(),
+                exit_code,
+                timed_out: false,
+            })
+        };
+        let not_installed = SandboxError::Io(std::io::ErrorKind::NotFound.into());
+        let timed_out = SandboxError::SetupStepTimedOut {
+            step: "a step",
+            seconds: 1,
+        };
+
+        assert_eq!(succeeded(exited(0)).unwrap().as_deref(), Some("out"));
+        assert_eq!(succeeded(exited(1)).unwrap(), None);
+        assert_eq!(succeeded(Err(not_installed)).unwrap(), None);
+        assert!(matches!(
+            succeeded(Err(timed_out)),
+            Err(SandboxError::SetupStepTimedOut { .. })
+        ));
+    }
+
+    /// A tool call that gives up must not abort the setup it started, and no
+    /// second setup may start while the first one runs.
+    #[tokio::test]
+    async fn setup_goes_on_under_its_lock_when_the_caller_gives_up() {
+        static LOCK: Mutex<()> = Mutex::const_new(());
+        let (finish, finished) = tokio::sync::oneshot::channel::<()>();
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let work = {
+            let done = done.clone();
+            async move {
+                finished.await.expect("the setup was not aborted");
+                done.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }
+        };
+
+        let caller = run_detached(LOCK.lock().await, work);
+        assert!(tokio::time::timeout(Duration::from_millis(50), caller)
+            .await
+            .is_err());
+        assert!(LOCK.try_lock().is_err(), "the lock was released early");
+
+        finish.send(()).expect("the setup still runs");
+        let _lock = tokio::time::timeout(Duration::from_secs(20), LOCK.lock())
+            .await
+            .expect("the lock is released when the setup ends");
+        assert!(done.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn a_failed_setup_is_remembered() {
+        // A data dir under a regular file fails at once, before any download.
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let manager = RootfsManager::new(SandboxConfig {
+            data_dir: file.path().join("sandbox"),
+            ..SandboxConfig::default()
+        });
+        assert_eq!(manager.last_failure(), None);
+
+        let error = manager.ensure_rootfs().await.unwrap_err();
+
+        assert_eq!(manager.last_failure(), Some(error.to_string()));
+    }
+
+    /// Needs the network: downloads the pinned proot, and runs steps on this
+    /// machine's own root filesystem.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "downloads the pinned proot release"]
+    async fn a_daemon_left_by_a_step_does_not_hold_up_the_real_proot() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = SandboxConfig {
+            data_dir: dir.path().to_path_buf(),
+            ..SandboxConfig::default()
+        };
+        let (proot, kill_on_exit) = super::super::proot::ProotExecutor::proot_for_setup(&config)
+            .await
+            .unwrap();
+        assert!(kill_on_exit, "{} lacks the flag", proot.display());
+        let step = |seconds| SetupStep {
+            name: "a step",
+            limit: Duration::from_secs(seconds),
+        };
+        let run = |script: String, seconds| {
+            let mut command =
+                proot_command(&proot, kill_on_exit, Path::new("/"), &script, Binds::None);
+            async move { run_step(&mut command, step(seconds), Stop::QuitFirst).await }
+        };
+        // The daemon has its own session, as gpg-agent does.
+        let daemon = "setsid sleep 4242 >/dev/null 2>&1 &";
+
+        let output = run(format!("{daemon} exit 3"), 30).await.unwrap();
+        assert_eq!(output.exit_code, 3);
+
+        let stuck = run(format!("{daemon} sleep 4242"), 2).await;
+        assert!(matches!(stuck, Err(SandboxError::SetupStepTimedOut { .. })));
+
+        let left = std::process::Command::new("sh")
+            .args([
+                "-c",
+                "ps -eo stat=,args= | grep '[s]leep 4242' | grep -v '^Z'",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&left.stdout), "");
+    }
+
+    /// Needs the network and about 5 GB: the whole first setup.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "downloads and updates the whole root filesystem"]
+    async fn a_fresh_setup_finishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = SandboxConfig {
+            data_dir: dir.path().to_path_buf(),
+            ..SandboxConfig::default()
+        };
+
+        RootfsManager::new(config.clone())
+            .ensure_rootfs()
+            .await
+            .unwrap();
+
+        assert!(RootfsManager::new(config).is_ready());
+    }
 
     #[cfg(unix)]
     fn rootfs_with_etc() -> (tempfile::TempDir, PathBuf) {

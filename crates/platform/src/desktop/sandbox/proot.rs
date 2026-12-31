@@ -226,6 +226,21 @@ pub struct ProotExecutor {
     proot_binary: PathBuf,
 }
 
+/// Whether this proot lists `--kill-on-exit` in its help.
+async fn accepts_kill_on_exit(proot: &Path) -> bool {
+    let help = Command::new(proot)
+        .arg("--help")
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    match tokio::time::timeout(Duration::from_secs(10), help).await {
+        Ok(Ok(help)) => [help.stdout, help.stderr]
+            .iter()
+            .any(|text| String::from_utf8_lossy(text).contains("--kill-on-exit")),
+        _ => false,
+    }
+}
+
 impl ProotExecutor {
     /// Create a new proot executor with the given config
     pub fn new(config: SandboxConfig, proot_binary: PathBuf) -> Self {
@@ -353,6 +368,37 @@ impl ProotExecutor {
         match Self::get_proot_path(config).await {
             Ok(path) => Ok(path),
             Err(_) => Self::download_proot(config).await,
+        }
+    }
+
+    /// The proot to run rootfs setup steps with, and whether it accepts
+    /// `--kill-on-exit`.
+    ///
+    /// Without that flag proot waits for every process the step left behind,
+    /// and `pacman-key` leaves a gpg-agent that never exits (pick#719). A
+    /// distribution's proot can be too old for it (Debian 13 ships 5.1.0, which
+    /// refuses the unknown option), so setup then uses the pinned build. The
+    /// proot on `PATH` stays the one used for tool commands.
+    pub(super) async fn proot_for_setup(config: &SandboxConfig) -> SandboxResult<(PathBuf, bool)> {
+        let proot = Self::ensure_proot(config).await?;
+        if accepts_kill_on_exit(&proot).await {
+            return Ok((proot, true));
+        }
+        let saved = config.proot_binary_path();
+        let pinned = if saved.exists() {
+            Ok(saved)
+        } else {
+            Self::download_proot(config).await
+        };
+        match pinned {
+            Ok(pinned) if accepts_kill_on_exit(&pinned).await => Ok((pinned, true)),
+            _ => {
+                tracing::warn!(
+                    "{} has no --kill-on-exit and the pinned proot is not available; a setup step that leaves a process running will wait for its time limit",
+                    proot.display()
+                );
+                Ok((proot, false))
+            }
         }
     }
 
@@ -681,6 +727,13 @@ mod tests {
             .output()
             .expect("the replaced proot runs");
         assert!(version.status.success());
+    }
+
+    /// `echo` stands in for a proot too old to list the flag.
+    #[tokio::test]
+    async fn a_proot_without_kill_on_exit_is_recognized() {
+        assert!(!accepts_kill_on_exit(Path::new("/bin/echo")).await);
+        assert!(!accepts_kill_on_exit(Path::new("/nonexistent/proot")).await);
     }
 
     #[cfg(target_os = "linux")]
