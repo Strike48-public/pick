@@ -165,15 +165,19 @@ fn extracted_subdir_for(aarch64: bool) -> Option<&'static str> {
 /// Files that every sandbox command or package install needs.
 const ESSENTIAL_FILES: [&str; 3] = ["bin/bash", "usr/bin/pacman", "usr/lib/libc.so.6"];
 
-/// The first of [`ESSENTIAL_FILES`] that is missing or cut off, if any.
-fn broken_file(rootfs: &Path) -> Option<&'static str> {
-    ESSENTIAL_FILES
-        .into_iter()
-        .find(|file| !is_whole_elf(&rootfs.join(file)))
+/// The first of [`ESSENTIAL_FILES`] that is missing or cut off, if any. An
+/// error means that a file could not be read, which says nothing about it.
+fn broken_file(rootfs: &Path) -> std::io::Result<Option<&'static str>> {
+    for file in ESSENTIAL_FILES {
+        if !is_whole_elf(&rootfs.join(file))? {
+            return Ok(Some(file));
+        }
+    }
+    Ok(None)
 }
 
 fn check_usable(rootfs: &Path) -> SandboxResult<()> {
-    match broken_file(rootfs) {
+    match broken_file(rootfs)? {
         None => Ok(()),
         Some(file) => Err(SandboxError::RootfsSetupFailed(format!(
             "/{file} in the root filesystem is missing or incomplete"
@@ -181,33 +185,50 @@ fn check_usable(rootfs: &Path) -> SandboxResult<()> {
     }
 }
 
+/// Write the marker that [`RootfsManager::is_ready`] looks for, if the rootfs
+/// is usable.
+async fn mark_complete(rootfs: &Path) -> SandboxResult<()> {
+    check_usable(rootfs)?;
+    tokio::fs::write(rootfs.join(".rootfs_version"), "1\n").await?;
+    Ok(())
+}
+
 /// Whether `path` is a 64-bit ELF file that reaches the end of its section
 /// header table. Linkers write that table last, so a file that was cut off when
 /// the disk filled up does not reach it.
-fn is_whole_elf(path: &Path) -> bool {
-    use std::io::Read;
+fn is_whole_elf(path: &Path) -> std::io::Result<bool> {
+    use std::io::{ErrorKind, Read};
 
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return false;
-    };
     let mut header = [0u8; 64];
-    if file.read_exact(&mut header).is_err() || !header.starts_with(b"\x7fELF\x02\x01") {
-        return false;
+    let read = std::fs::File::open(path).and_then(|mut file| {
+        file.read_exact(&mut header)?;
+        file.metadata()
+    });
+    let len = match read {
+        Ok(meta) => meta.len(),
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::UnexpectedEof) => {
+            return Ok(false)
+        }
+        Err(e) => return Err(e),
+    };
+    if !header.starts_with(b"\x7fELF\x02\x01") {
+        return Ok(false);
     }
     let u16_at = |at: usize| u64::from(u16::from_le_bytes([header[at], header[at + 1]]));
     let mut offset = [0u8; 8];
     offset.copy_from_slice(&header[0x28..0x30]);
     let table_end = u64::from_le_bytes(offset).saturating_add(u16_at(0x3a) * u16_at(0x3c));
-    file.metadata().is_ok_and(|meta| meta.len() >= table_end)
+    Ok(len >= table_end)
 }
 
 /// Rootfs manager for BlackArch environment
 pub struct RootfsManager {
     config: SandboxConfig,
-    /// Set once [`ESSENTIAL_FILES`] were found whole. They are not read again
-    /// after that: pacman rewrites them when it upgrades them, and a check at
-    /// that moment would send a working rootfs through setup, which deletes it.
-    found_whole: AtomicBool,
+    /// Set once [`ESSENTIAL_FILES`] were found whole. Their content is not
+    /// checked again after that: pacman rewrites them when it upgrades them, and
+    /// a half-written file would send a working rootfs through setup, which
+    /// deletes it.
+    found_whole: Arc<AtomicBool>,
     /// Why the last setup attempt failed; `None` before one and after a success.
     last_failure: Arc<std::sync::Mutex<Option<String>>>,
 }
@@ -247,7 +268,7 @@ impl RootfsManager {
     pub fn new(config: SandboxConfig) -> Self {
         Self {
             config,
-            found_whole: AtomicBool::new(false),
+            found_whole: Arc::default(),
             last_failure: Arc::default(),
         }
     }
@@ -289,14 +310,18 @@ impl RootfsManager {
         // Older builds wrote the marker even when the disk filled up while the
         // rootfs was unpacked, so the marker alone does not prove much.
         if !self.found_whole.load(Ordering::Relaxed) {
-            if let Some(file) = broken_file(&rootfs) {
-                tracing::warn!(
-                    "/{file} in the rootfs at {} is missing or incomplete - it will be set up again",
-                    rootfs.display()
-                );
-                return false;
+            match broken_file(&rootfs) {
+                Ok(None) => self.found_whole.store(true, Ordering::Relaxed),
+                Ok(Some(file)) => {
+                    tracing::warn!(
+                        "/{file} in the rootfs at {} is missing or incomplete - it will be set up again",
+                        rootfs.display()
+                    );
+                    return false;
+                }
+                // Not a reason to delete the rootfs. The next call checks again.
+                Err(e) => tracing::warn!("Could not check the rootfs at {}: {e}", rootfs.display()),
             }
-            self.found_whole.store(true, Ordering::Relaxed);
         }
 
         true
@@ -327,7 +352,7 @@ impl RootfsManager {
 
         let setup = Self {
             config: self.config.clone(),
-            found_whole: AtomicBool::new(false),
+            found_whole: self.found_whole.clone(),
             last_failure: self.last_failure.clone(),
         };
         run_detached(lock, async move {
@@ -404,11 +429,8 @@ impl RootfsManager {
 
         // The steps above tolerate a failed package update. Do not mark the
         // rootfs complete if one left a file it needs incomplete.
-        check_usable(&rootfs)?;
-
-        // Create version marker to indicate this rootfs has been updated
-        let version_marker = rootfs.join(".rootfs_version");
-        tokio::fs::write(&version_marker, "1\n").await?;
+        mark_complete(&rootfs).await?;
+        self.found_whole.store(true, Ordering::Relaxed);
 
         tracing::info!("BlackArch rootfs setup complete");
 
@@ -1357,6 +1379,37 @@ mod tests {
         let (_dir, manager) = ready_rootfs();
         assert!(manager.is_ready());
         cut(&manager.config.rootfs_dir().join("bin/bash"), 0);
+        assert!(manager.is_ready());
+    }
+
+    /// A directory in place of the program cannot be read.
+    #[test]
+    fn a_read_error_does_not_condemn_a_working_rootfs() {
+        let (_dir, manager) = ready_rootfs();
+        let bash = manager.config.rootfs_dir().join("bin/bash");
+        std::fs::remove_file(&bash).unwrap();
+        std::fs::create_dir(&bash).unwrap();
+        assert!(manager.is_ready());
+
+        // The check was not settled by that, so real damage is still found.
+        std::fs::remove_dir(&bash).unwrap();
+        std::fs::write(&bash, "").unwrap();
+        assert!(!manager.is_ready());
+    }
+
+    #[tokio::test]
+    async fn only_a_usable_rootfs_is_marked_complete() {
+        let (_dir, manager) = ready_rootfs();
+        let rootfs = manager.config.rootfs_dir();
+        let marker = rootfs.join(".rootfs_version");
+        std::fs::remove_file(&marker).unwrap();
+
+        cut(&rootfs.join("usr/lib/libc.so.6"), 32);
+        assert!(mark_complete(&rootfs).await.is_err());
+        assert!(!marker.exists());
+
+        write_whole_elf(&rootfs.join("usr/lib/libc.so.6"));
+        mark_complete(&rootfs).await.unwrap();
         assert!(manager.is_ready());
     }
 
