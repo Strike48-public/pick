@@ -74,6 +74,15 @@ spec:
             {{- if .Values.connector.matrixApiUrl }}
             - name: MATRIX_API_URL
               value: {{ .Values.connector.matrixApiUrl | quote }}
+            {{- /* Pick takes its gRPC host from STRIKE48_API_URL when STRIKE48_HOST is unset. */}}
+            {{- if .Values.connector.strikeUrl }}
+            - name: STRIKE48_API_URL
+              value: {{ .Values.connector.matrixApiUrl | quote }}
+            {{- end }}
+            {{- end }}
+            {{- if eq (toString .Values.connector.allowPrivateIps) "true" }}
+            - name: PENTEST_ALLOW_PRIVATE_IPS
+              value: "true"
             {{- end }}
             {{- if .Values.strikehub.socket }}
             - name: STRIKEHUB_SOCKET
