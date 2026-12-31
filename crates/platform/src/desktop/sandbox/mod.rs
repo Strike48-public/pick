@@ -11,6 +11,7 @@ pub mod docker;
 pub mod probe;
 pub mod proot;
 pub mod rootfs;
+mod setup_step;
 pub mod wsl;
 pub mod wsl_install;
 
@@ -134,6 +135,12 @@ const VERIFY_COMMAND: &str = "true";
 /// a `docker run` can take several seconds to start.
 const VERIFY_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// How long a tool call waits for a rootfs setup before it is told that the
+/// sandbox is still being set up. A first setup takes minutes; a tool call that
+/// waited for it would only hit its caller's own time limit, with no reason
+/// given (pick#719).
+const SETUP_GRACE: Duration = Duration::from_secs(20);
+
 /// The outcome of running [`VERIFY_COMMAND`] on one backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Verification {
@@ -200,6 +207,8 @@ pub struct SandboxManager {
     /// [`workspace_confining_backend`]); a backend switch or a failed setup
     /// clears it.
     verification: Mutex<Option<Verification>>,
+    /// [`SETUP_GRACE`], shorter in tests.
+    setup_grace: Duration,
 }
 
 #[derive(Debug)]
@@ -229,6 +238,7 @@ impl SandboxManager {
             rootfs_manager,
             state,
             verification: Mutex::new(None),
+            setup_grace: SETUP_GRACE,
         })
     }
 
@@ -252,6 +262,7 @@ impl SandboxManager {
             rootfs_manager,
             state: Mutex::new(ManagerState { backend }),
             verification: Mutex::new(None),
+            setup_grace: SETUP_GRACE,
         }
     }
 
@@ -530,6 +541,27 @@ impl SandboxManager {
         result
     }
 
+    /// [`Self::ensure_ready`] for a tool call: waits at most the setup grace
+    /// for the rootfs, then returns [`SandboxError::SettingUp`]. The setup goes
+    /// on without the caller. Docker and WSL have no rootfs here and are waited
+    /// for as before.
+    async fn ensure_ready_for_call(&self) -> SandboxResult<()> {
+        let uses_rootfs = matches!(
+            self.lock_state()?.backend,
+            SandboxBackend::Bwrap | SandboxBackend::Proot
+        );
+        if !uses_rootfs || self.is_ready() {
+            return self.ensure_ready().await;
+        }
+        tokio::time::timeout(self.setup_grace, self.ensure_ready())
+            .await
+            .unwrap_or_else(|_| {
+                Err(SandboxError::SettingUp {
+                    last_failure: self.rootfs_manager.last_failure(),
+                })
+            })
+    }
+
     async fn set_up(&self) -> SandboxResult<()> {
         let backend = self.lock_state()?.backend;
 
@@ -654,7 +686,7 @@ impl SandboxManager {
         R: FnOnce(SandboxBackend) -> RFut,
         RFut: std::future::Future<Output = SandboxResult<CommandResult>>,
     {
-        self.ensure_ready().await?;
+        self.ensure_ready_for_call().await?;
 
         // Read the backend once and dispatch on that snapshot, so a concurrent
         // `try_fallback_to` cannot flip the value between the log line and the
@@ -921,6 +953,33 @@ mod tests {
         manager.try_fallback_to(SandboxBackend::Proot).unwrap();
         assert!(!manager.is_verified());
         assert_eq!(verified_backend(Some(&manager)), None);
+    }
+
+    /// A tool call that arrives while another caller sets the rootfs up gets an
+    /// answer instead of waiting for the whole setup (pick#719).
+    #[tokio::test]
+    async fn a_tool_call_during_setup_is_told_that_setup_is_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = SandboxConfig {
+            data_dir: dir.path().to_path_buf(),
+            ..SandboxConfig::default()
+        };
+        let mut manager = SandboxManager::with_config_for_test(SandboxBackend::Proot, config);
+        manager.setup_grace = Duration::from_millis(100);
+        // Held for the whole call, so the call never starts a setup itself.
+        let _setup = rootfs::RootfsManager::hold_setup_lock_for_test().await;
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(20),
+            manager.execute("true", Duration::from_secs(5), None, &[]),
+        )
+        .await
+        .expect("the call must not wait for the setup");
+
+        assert!(
+            matches!(result, Err(SandboxError::SettingUp { last_failure: None })),
+            "{result:?}"
+        );
     }
 
     /// A manager whose setup fails (the k3s Pick image without `zstd` could

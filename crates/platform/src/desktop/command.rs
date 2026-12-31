@@ -5,6 +5,7 @@
 //! The sandbox can be disabled via `set_use_sandbox(false)`.
 
 use super::sandbox;
+use super::sandbox::config::{SandboxError, SandboxResult};
 use crate::traits::CommandResult;
 use pentest_core::error::{Error, Result};
 use std::path::Path;
@@ -236,7 +237,7 @@ pub async fn execute_command_in_dir_redacted(
         Ok(manager) => {
             tracing::info!("[execute_command] Sandbox manager obtained, backend={}, is_ready={}, executing: {}",
                 manager.backend(), manager.is_ready(), loggable_cmd);
-            match manager
+            manager
                 .execute(
                     &full_cmd,
                     timeout_duration,
@@ -244,10 +245,7 @@ pub async fn execute_command_in_dir_redacted(
                     &sandbox_secret_refs,
                 )
                 .await
-            {
-                Ok(result) => SandboxAttempt::Executed(result),
-                Err(e) => SandboxAttempt::ExecFailed(e.to_string()),
-            }
+                .into()
         }
         Err(e) => SandboxAttempt::InitFailed(e.to_string()),
     };
@@ -324,8 +322,21 @@ enum SandboxAttempt {
     /// The sandbox manager was obtained but executing the command failed
     /// (rootfs not set up, backend spawn failure, ...).
     ExecFailed(String),
+    /// The rootfs setup is still running, so the command did not run. It works
+    /// once setup is done.
+    SettingUp(String),
     /// The sandbox manager could not be initialized (no backend available, ...).
     InitFailed(String),
+}
+
+impl From<SandboxResult<CommandResult>> for SandboxAttempt {
+    fn from(result: SandboxResult<CommandResult>) -> Self {
+        match result {
+            Ok(result) => Self::Executed(result),
+            Err(e @ SandboxError::SettingUp { .. }) => Self::SettingUp(e.to_string()),
+            Err(e) => Self::ExecFailed(e.to_string()),
+        }
+    }
 }
 
 /// Decide the result of an enabled-sandbox attempt, failing closed.
@@ -350,6 +361,10 @@ fn resolve_enabled_attempt(cmd: &str, attempt: SandboxAttempt) -> Result<Command
                 "sandbox execution failed for '{cmd}': {e}. Refusing to run on the host; \
                  switch to Native shell mode (or set DISABLE_SANDBOX=true) to run unsandboxed."
             )))
+        }
+        SandboxAttempt::SettingUp(e) => {
+            tracing::warn!("[execute_command] Did not run '{}': {}", cmd, e);
+            Err(Error::ToolExecution(format!("'{cmd}' was not run: {e}")))
         }
         SandboxAttempt::InitFailed(e) => {
             tracing::error!(
@@ -495,14 +510,14 @@ pub(crate) async fn execute_command_direct(
 /// signals while the child has NOT been reaped, so the pid/pgid cannot yet
 /// have been recycled by the kernel for an unrelated process group.
 #[cfg(unix)]
-struct ProcessGroupKiller {
+pub(crate) struct ProcessGroupKiller {
     pgid: i32,
     armed: bool,
 }
 
 #[cfg(unix)]
 impl ProcessGroupKiller {
-    fn new(pid: u32) -> Self {
+    pub(crate) fn new(pid: u32) -> Self {
         Self {
             pgid: pid as i32,
             armed: true,
@@ -511,12 +526,12 @@ impl ProcessGroupKiller {
 
     /// Disarm after observing the child's exit, so we never signal a pgid that
     /// could since have been reused.
-    fn disarm(&mut self) {
+    pub(crate) fn disarm(&mut self) {
         self.armed = false;
     }
 
     /// SIGKILL the whole process group once, if still armed.
-    fn kill_now(&mut self) {
+    pub(crate) fn kill_now(&mut self) {
         if self.armed {
             self.armed = false;
             // Negative pid targets the process group led by `pgid`.
@@ -695,6 +710,24 @@ mod tests {
         let err = result.expect_err("sandbox init failure must not run on the host");
         assert!(matches!(err, Error::ToolExecution(_)));
         assert!(err.to_string().contains("masscan"));
+    }
+
+    /// Waiting is the fix here, so the message must not send the caller to the
+    /// host shell the way a broken sandbox does.
+    #[test]
+    fn a_command_during_setup_is_told_to_try_again() {
+        let error = SandboxError::SettingUp {
+            last_failure: Some("no network".to_string()),
+        };
+        let err = resolve_enabled_attempt("nmap", Err(error).into())
+            .expect_err("the command did not run");
+
+        assert!(matches!(err, Error::ToolExecution(_)));
+        let msg = err.to_string();
+        for part in ["nmap", "was not run", "still being set up", "no network"] {
+            assert!(msg.contains(part), "missing {part:?} in: {msg}");
+        }
+        assert!(!msg.contains("Native"), "{msg}");
     }
 
     #[test]
