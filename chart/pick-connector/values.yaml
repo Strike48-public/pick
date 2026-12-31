@@ -33,7 +33,8 @@ connector:
   # Let Pick connect to private (RFC 1918, IPv6 ULA) and loopback addresses,
   # which it refuses by default. This also lets the scan tools that check their
   # target address scan private and loopback targets. Link-local addresses,
-  # including cloud metadata (169.254.169.254), stay blocked. Pick logs a
+  # including cloud metadata at 169.254.169.254, stay blocked, but the AWS IPv6
+  # metadata address (fd00:ec2::254) is a ULA and is allowed. Pick logs a
   # warning when this is on.
   allowPrivateIps: false
 
