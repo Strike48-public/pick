@@ -271,8 +271,13 @@ jobs:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
 
-      - name: Install protobuf
-        run: brew install protobuf
+      # Not brew: Homebrew has no Intel Mac bottles for protobuf, so it builds
+      # protobuf and its dependencies from source.
+      - name: Install protoc
+        uses: arduino/setup-protoc@v3
+        with:
+          version: "27.x"
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
 
       # Easy-mode-first desktop build (see the Linux desktop job for rationale).
       - name: Build
@@ -705,8 +710,13 @@ jobs:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
 
-      - name: Install protobuf
-        run: brew install protobuf
+      # Not brew: Homebrew has no Intel Mac bottles for protobuf, so it builds
+      # protobuf and its dependencies from source.
+      - name: Install protoc
+        uses: arduino/setup-protoc@v3
+        with:
+          version: "27.x"
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
 
       # Easy-mode-first headless build (see the Linux headless job for rationale).
       - name: Build

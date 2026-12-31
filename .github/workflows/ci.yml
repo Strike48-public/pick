@@ -188,8 +188,13 @@ jobs:
       DISABLE_SANDBOX: "true"
     steps:
       - uses: actions/checkout@v5
-      - name: Install protobuf
-        run: brew install protobuf
+      # Not brew, to match the Intel Mac jobs in release.yml: Homebrew has no
+      # Intel Mac bottles for protobuf.
+      - name: Install protoc
+        uses: arduino/setup-protoc@v3
+        with:
+          version: "27.x"
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
       - uses: dtolnay/rust-toolchain@1.99.1
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --package pentest-headless --package pentest-platform --package pentest-core --locked --features pentest-platform/desktop-pcap
@@ -302,8 +307,13 @@ jobs:
       DISABLE_SANDBOX: "true"
     steps:
       - uses: actions/checkout@v5
-      - name: Install protobuf
-        run: brew install protobuf
+      # Not brew, to match the Intel Mac jobs in release.yml: Homebrew has no
+      # Intel Mac bottles for protobuf.
+      - name: Install protoc
+        uses: arduino/setup-protoc@v3
+        with:
+          version: "27.x"
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
       - uses: dtolnay/rust-toolchain@1.99.1
         with:
           targets: aarch64-apple-ios
