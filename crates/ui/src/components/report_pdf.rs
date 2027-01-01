@@ -215,7 +215,7 @@ mod tests {
         let saved = html(
             PdfState::Saved {
                 folder: "Downloads".into(),
-                path: "/home/demo/Downloads/Pick - Report.pdf".into(),
+                path: "/home/user/Downloads/Pick - Report.pdf".into(),
             },
             true,
         );
@@ -224,7 +224,7 @@ mod tests {
             "{saved}"
         );
         assert!(
-            saved.contains("/home/demo/Downloads/Pick - Report.pdf"),
+            saved.contains("/home/user/Downloads/Pick - Report.pdf"),
             "{saved}"
         );
     }
