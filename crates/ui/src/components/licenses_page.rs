@@ -54,6 +54,13 @@ pub fn LicensesPage() -> Element {
                 }
 
                 LicenseCard {
+                    name: "IBM Plex",
+                    license: "SIL OFL 1.1",
+                    description: "Fonts in saved PDF reports",
+                    url: "https://github.com/IBM/plex"
+                }
+
+                LicenseCard {
                     name: "Rust",
                     license: "MIT/Apache-2.0",
                     description: "Programming language",

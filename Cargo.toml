@@ -5,6 +5,7 @@ members = [
     "crates/platform",
     "crates/ui",
     "crates/tools",
+    "crates/report-pdf",
     "crates/cyberchef",
     "apps/desktop",
     "apps/web",
@@ -89,6 +90,13 @@ sha2 = "0.10"
 syntect = { version = "5", default-features = false, features = ["default-fancy"] }
 pulldown-cmark = { version = "0.12", default-features = false, features = ["html"] }
 
+# Report PDF (crates/report-pdf). parley's own defaults link the system's
+# fontconfig on Linux; `fontconfig-dlopen` loads it only if it is there, so the
+# binaries gain no new shared library.
+krilla = { version = "0.8.2", default-features = false, features = ["raster-images"] }
+parley = { version = "0.13", default-features = false, features = ["std"] }
+fontique = { version = "0.13", features = ["fontconfig-dlopen"] }
+
 # Icons
 lucide-dioxus = { version = "2", features = ["all-icons"] }
 
@@ -104,6 +112,7 @@ pentest-core = { path = "crates/core" }
 pentest-platform = { path = "crates/platform", default-features = false }
 pentest-ui = { path = "crates/ui", default-features = false }
 pentest-tools = { path = "crates/tools", default-features = false }
+pentest-report-pdf = { path = "crates/report-pdf" }
 
 [profile.release]
 lto = true

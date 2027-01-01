@@ -190,7 +190,7 @@ body {
        (46x28 pill), the chat scroll-to-bottom FAB (28x28 circle), and page back
        buttons (.easy-doc-back). Desktop (>768px) never hit this rule, which is
        why it looked right there but broke in the mobile WebView. */
-    button:not(.easy-toggle):not(.chat-scroll-to-bottom):not(.easy-doc-back):not(.viz-fullscreen-close),
+    button:not(.easy-toggle):not(.chat-scroll-to-bottom):not(.easy-doc-back):not(.viz-fullscreen-close):not(.easy-doc-pdf-btn):not(.easy-doc-notice-btn),
     .action-card,
     .tab-item {
         min-height: 48px;
@@ -978,6 +978,31 @@ body {
     display: flex; align-items: center; justify-content: center;
 }
 .easy-doc-share-btn svg { width: 22px; height: 22px; display: block; }
+
+/* "Download PDF" in the titlebar, and what came of it at the bottom. */
+.easy-doc-pdf-btn {
+    flex-shrink: 0; border: none; cursor: pointer;
+    background: var(--em-brand); color: var(--em-on-primary);
+    font-family: var(--font-sans); font-size: 14px; font-weight: 600;
+    padding: var(--em-space-2) var(--em-space-4);
+    border-radius: var(--em-radius-pill);
+    white-space: nowrap;
+}
+.easy-doc-pdf-btn:hover:not(:disabled) { background: var(--em-brand-strong); }
+.easy-doc-pdf-btn:disabled { opacity: 0.55; cursor: default; }
+.easy-doc-notice {
+    display: flex; align-items: center; gap: var(--em-space-2);
+    max-width: 720px; margin: 0 auto;
+}
+.easy-doc-notice.is-error { color: var(--em-error); }
+.easy-doc-notice-text { flex: 1; min-width: 0; text-align: left; overflow-wrap: anywhere; }
+.easy-doc-notice-btn {
+    flex-shrink: 0; background: none; cursor: pointer; color: inherit;
+    font-family: var(--font-sans); font-size: 13px; font-weight: 600;
+    padding: var(--em-space-1) var(--em-space-3);
+    border: 1px solid var(--em-border-strong); border-radius: var(--em-radius-pill);
+}
+.easy-doc-notice-btn:hover { background: var(--em-surface-soft); }
 
 /* Transient toast, floated above the content near the bottom. */
 .easy-doc-toast-float {
