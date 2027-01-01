@@ -526,19 +526,7 @@ impl RootfsManager {
             Self::force_remove_dir_all(rootfs);
             tokio::fs::create_dir_all(rootfs).await?;
             tracing::info!("Extracting ALARM rootfs...");
-            // --delay-directory-restore: see the x86_64 branch below — ALARM
-            // packs the same read-only cadir, so defer dir-perm restore or the
-            // symlinks inside it fail to extract.
-            let mut tar = Command::new("tar");
-            tar.args([
-                "--delay-directory-restore",
-                "-xzf",
-                &tarball_path.to_string_lossy(),
-                "-C",
-                &rootfs.to_string_lossy(),
-                "--no-same-owner",
-            ]);
-            unpack(&mut tar, rootfs).await?;
+            unpack_archive(&tarball_path, rootfs, rootfs).await?;
             tokio::fs::remove_file(&tarball_path).await.ok();
 
             // Ensure the extracted tree is owner-writable (the archive root is
@@ -577,25 +565,7 @@ impl RootfsManager {
             Self::force_remove_dir_all(leftover);
         }
 
-        // --delay-directory-restore: the Arch bootstrap packs read-only dirs
-        // (e.g. etc/ca-certificates/extracted/cadir, mode 0555) BEFORE the
-        // symlinks that live inside them. Without this flag GNU tar creates the
-        // dir read-only, then can't write its own children -> "Cannot create
-        // symlink ... Permission denied" and the extract aborts, leaving a
-        // broken rootfs. The flag defers directory permission restoration until
-        // after contents are written (reproduced on the 2024.01.01 bootstrap
-        // cut this path downloads).
-        let tarball_str = tarball_path.to_string_lossy();
-        let mut tar = Command::new("tar");
-        tar.args([
-            "--delay-directory-restore",
-            "-xaf",
-            &tarball_str,
-            "-C",
-            &self.config.data_dir.to_string_lossy(),
-            "--no-same-owner",
-        ]);
-        unpack(&mut tar, &staging).await?;
+        unpack_archive(&tarball_path, &self.config.data_dir, &staging).await?;
 
         // The archive packs its dirs (including the `root.x86_64` root itself)
         // as mode 0555 (read-only). This bites in THREE places, so restore
@@ -1133,10 +1103,10 @@ async fn extract(tar: &mut Command) -> SandboxResult<ChildOutput> {
 
 /// Unpack the root filesystem with `tar`, which writes it to `into`.
 ///
-/// Any error from tar is a failure. Both pinned archives unpack with exit code
-/// 0, and when a write fails tar leaves that file incomplete and goes on with
-/// the next one (pick#721). A partial tree is removed, so that it does not keep
-/// the disk full.
+/// Any error from tar is a failure. Both pinned archives unpack with exit code 0
+/// through [`unpack_archive`], and when a write fails tar leaves that file
+/// incomplete and goes on with the next one (pick#721). A partial tree is
+/// removed, so that it does not keep the disk full.
 async fn unpack(tar: &mut Command, into: &Path) -> SandboxResult<()> {
     let result = extract(tar).await.and_then(|output| {
         if output.exit_code == 0 {
@@ -1152,6 +1122,30 @@ async fn unpack(tar: &mut Command, into: &Path) -> SandboxResult<()> {
         RootfsManager::force_remove_dir_all(into);
     }
     result
+}
+
+/// A folder that both pinned archives pack read-only (0555) with files inside
+/// it. Creating it also creates the folders above it, up to the root of the
+/// tree, so those stay writable as well.
+const READ_ONLY_DIR: &str = "etc/ca-certificates/extracted/cadir";
+
+/// Unpack `tarball` in `parent`. Its root filesystem ends up at `tree`.
+///
+/// tar must be able to write into [`READ_ONLY_DIR`]. For an ordinary user, GNU
+/// tar adds the write permission by itself and `--delay-directory-restore` takes
+/// it away last. For root it does not, because root can usually write anywhere.
+/// Root in a container without `CAP_DAC_OVERRIDE` cannot, which is how the Helm
+/// chart's `full` profile runs. So create the folder first, and have tar keep
+/// its mode.
+async fn unpack_archive(tarball: &Path, parent: &Path, tree: &Path) -> SandboxResult<()> {
+    tokio::fs::create_dir_all(tree.join(READ_ONLY_DIR)).await?;
+    let mut tar = Command::new("tar");
+    tar.args(["--delay-directory-restore", "--no-overwrite-dir", "-xaf"])
+        .arg(tarball)
+        .arg("-C")
+        .arg(parent)
+        .arg("--no-same-owner");
+    unpack(&mut tar, tree).await
 }
 
 /// The first error in tar's stderr. A full disk gives one line per file, and
@@ -1362,6 +1356,47 @@ mod tests {
 
         unpack(&mut run(0), &into).await.unwrap();
         assert!(into.exists());
+    }
+
+    /// Root without `CAP_DAC_OVERRIDE` cannot write into a 0555 folder. The mode
+    /// is checked too, because any other user can unpack the archive either way.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_read_only_folder_is_writable_while_it_is_unpacked() {
+        use std::os::unix::fs::PermissionsExt;
+
+        for wrapper in ["root.x86_64", "."] {
+            let dir = tempfile::tempdir().unwrap();
+            let packed = dir.path().join("packed");
+            let cadir = packed.join(wrapper).join(READ_ONLY_DIR);
+            std::fs::create_dir_all(&cadir).unwrap();
+            std::fs::write(cadir.join("ca.pem"), "ca").unwrap();
+            std::os::unix::fs::symlink("ca.pem", cadir.join("99e1b953.0")).unwrap();
+            std::fs::set_permissions(&cadir, PermissionsExt::from_mode(0o555)).unwrap();
+
+            let tarball = dir.path().join("archive.tar.gz");
+            let packed_ok = std::process::Command::new("tar")
+                .arg("-czf")
+                .arg(&tarball)
+                .arg("-C")
+                .arg(&packed)
+                .arg(wrapper)
+                .status()
+                .unwrap();
+            assert!(packed_ok.success());
+            // So that the temp folder can be removed.
+            std::fs::set_permissions(&cadir, PermissionsExt::from_mode(0o755)).unwrap();
+
+            let parent = dir.path().join("out");
+            std::fs::create_dir(&parent).unwrap();
+            let tree = parent.join(wrapper);
+            unpack_archive(&tarball, &parent, &tree).await.unwrap();
+
+            let unpacked = tree.join(READ_ONLY_DIR);
+            assert_eq!(std::fs::read(unpacked.join("99e1b953.0")).unwrap(), b"ca");
+            let mode = std::fs::metadata(&unpacked).unwrap().permissions().mode();
+            assert_eq!(mode & 0o200, 0o200, "{wrapper}: {mode:o}");
+        }
     }
 
     /// The disk can also be full when the marker itself is written.
