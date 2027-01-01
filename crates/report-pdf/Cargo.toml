@@ -1,0 +1,30 @@
+[package]
+name = "pentest-report-pdf"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Turns a saved scan report into a branded PDF, on the user's own computer"
+
+[dependencies]
+pentest-core = { workspace = true }
+
+# PDF writing. Default features stay off except raster images, which is only
+# needed so emoji from a system font with bitmap glyphs still draw.
+krilla = { workspace = true }
+# Line breaking, right-to-left text and falling back to a system font for
+# scripts the built-in fonts do not cover.
+parley = { workspace = true }
+fontique = { workspace = true }
+
+pulldown-cmark = { workspace = true }
+html-escape = { workspace = true }
+chrono = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+dirs = { workspace = true }
+open = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

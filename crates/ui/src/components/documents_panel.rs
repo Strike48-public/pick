@@ -13,6 +13,7 @@
 //! to the current conversation.
 
 use crate::clipboard::copy_to_clipboard;
+use crate::components::report_pdf::{PdfButton, PdfNotice, PdfSource, PdfState};
 use dioxus::document;
 use dioxus::prelude::*;
 use pentest_core::matrix::{BadgeKind, DocumentSummary, MatrixChatClient, ReportMeta};
@@ -443,6 +444,9 @@ pub fn DocumentViewer(props: DocumentViewerProps) -> Element {
     let doc = props.doc.clone();
 
     let mut html = use_signal(String::new);
+    // The report as the server sent it, for the PDF. None until loaded.
+    let mut content = use_signal(|| None::<String>);
+    let mut pdf_state = use_signal(PdfState::default);
     let mut load_error = use_signal(|| None::<String>);
     let mut toast = use_signal(|| None::<String>);
     // Whether the top-right share menu is open.
@@ -465,6 +469,7 @@ pub fn DocumentViewer(props: DocumentViewerProps) -> Element {
                     Ok(md) => {
                         let (_fm, body) = pentest_core::rendering::split_frontmatter(&md);
                         html.set(render_report_markdown(body));
+                        content.set(Some(md));
                         // Load the shared chart/mermaid libs (idempotent) then
                         // render any ```mermaid```/```echarts``` fences inside the
                         // viewer's own container. The chat panel does the same for
@@ -502,6 +507,8 @@ pub fn DocumentViewer(props: DocumentViewerProps) -> Element {
                 document_id.clone(),
             );
             share_open.set(false);
+            // One message at a time at the bottom of the viewer.
+            pdf_state.set(PdfState::Idle);
             spawn(async move {
                 // Telemetry (#278): time the user's "create share link" action
                 // as a ui.action span with a real duration. Only the action name
@@ -575,6 +582,15 @@ pub fn DocumentViewer(props: DocumentViewerProps) -> Element {
                     onclick: move |_| { let v = share_open(); share_open.set(!v); },
                     dangerous_inner_html: SHARE_ICON_SVG,
                 }
+                PdfButton {
+                    state: pdf_state,
+                    source: content().map(|content| PdfSource {
+                        title: title.clone(),
+                        timestamp: doc.timestamp.clone(),
+                        content,
+                    }),
+                    on_start: move |_| toast.set(None),
+                }
                 // Share menu nested in the bar so it anchors to the bar's bottom
                 // edge (CSS top:100%) — no guessed pixel offset.
                 if share_open() {
@@ -639,6 +655,7 @@ pub fn DocumentViewer(props: DocumentViewerProps) -> Element {
             if let Some(msg) = toast() {
                 div { class: "easy-doc-toast-float", "{msg}" }
             }
+            PdfNotice { state: pdf_state }
             // Full-screen scrim to catch taps outside the menu (closes it).
             if share_open() {
                 div {
