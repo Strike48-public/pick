@@ -31,7 +31,8 @@ pub fn distros_dir() -> PathBuf {
 }
 
 /// Check whether the BlackArch sandbox rootfs is fully set up on disk.
-/// Mirrors the check in `RootfsManager::is_ready()` without needing the platform crate.
+/// Looks for the completion marker only. `RootfsManager::is_ready()` also checks
+/// the files, so it can still set up a rootfs again that counts as ready here.
 pub fn is_blackarch_ready() -> bool {
     let data_dir = sandbox_data_dir();
 

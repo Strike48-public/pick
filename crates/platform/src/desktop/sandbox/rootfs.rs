@@ -8,6 +8,7 @@ use super::setup_step::{run_step, SetupStep, Stop};
 use crate::desktop::ChildOutput;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
@@ -161,9 +162,73 @@ fn extracted_subdir_for(aarch64: bool) -> Option<&'static str> {
     }
 }
 
+/// Files that every sandbox command or package install needs.
+const ESSENTIAL_FILES: [&str; 3] = ["bin/bash", "usr/bin/pacman", "usr/lib/libc.so.6"];
+
+/// The first of [`ESSENTIAL_FILES`] that is missing or cut off, if any. An
+/// error means that a file could not be read, which says nothing about it.
+fn broken_file(rootfs: &Path) -> std::io::Result<Option<&'static str>> {
+    for file in ESSENTIAL_FILES {
+        if !is_whole_elf(&rootfs.join(file))? {
+            return Ok(Some(file));
+        }
+    }
+    Ok(None)
+}
+
+fn check_usable(rootfs: &Path) -> SandboxResult<()> {
+    match broken_file(rootfs)? {
+        None => Ok(()),
+        Some(file) => Err(SandboxError::RootfsSetupFailed(format!(
+            "/{file} in the root filesystem is missing or incomplete"
+        ))),
+    }
+}
+
+/// Write the marker that [`RootfsManager::is_ready`] looks for, if the rootfs
+/// is usable.
+async fn mark_complete(rootfs: &Path) -> SandboxResult<()> {
+    check_usable(rootfs)?;
+    tokio::fs::write(rootfs.join(".rootfs_version"), "1\n").await?;
+    Ok(())
+}
+
+/// Whether `path` is a 64-bit ELF file that reaches the end of its section
+/// header table. Linkers write that table last, so a file that was cut off when
+/// the disk filled up does not reach it.
+fn is_whole_elf(path: &Path) -> std::io::Result<bool> {
+    use std::io::{ErrorKind, Read};
+
+    let mut header = [0u8; 64];
+    let read = std::fs::File::open(path).and_then(|mut file| {
+        file.read_exact(&mut header)?;
+        file.metadata()
+    });
+    let len = match read {
+        Ok(meta) => meta.len(),
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::UnexpectedEof) => {
+            return Ok(false)
+        }
+        Err(e) => return Err(e),
+    };
+    if !header.starts_with(b"\x7fELF\x02\x01") {
+        return Ok(false);
+    }
+    let u16_at = |at: usize| u64::from(u16::from_le_bytes([header[at], header[at + 1]]));
+    let mut offset = [0u8; 8];
+    offset.copy_from_slice(&header[0x28..0x30]);
+    let table_end = u64::from_le_bytes(offset).saturating_add(u16_at(0x3a) * u16_at(0x3c));
+    Ok(len >= table_end)
+}
+
 /// Rootfs manager for BlackArch environment
 pub struct RootfsManager {
     config: SandboxConfig,
+    /// Set once [`ESSENTIAL_FILES`] were found whole. Their content is not
+    /// checked again after that: pacman rewrites them when it upgrades them, and
+    /// a half-written file would send a working rootfs through setup, which
+    /// deletes it.
+    found_whole: Arc<AtomicBool>,
     /// Why the last setup attempt failed; `None` before one and after a success.
     last_failure: Arc<std::sync::Mutex<Option<String>>>,
 }
@@ -203,6 +268,7 @@ impl RootfsManager {
     pub fn new(config: SandboxConfig) -> Self {
         Self {
             config,
+            found_whole: Arc::default(),
             last_failure: Arc::default(),
         }
     }
@@ -234,9 +300,28 @@ impl RootfsManager {
         // Check if rootfs has been through the initial system update
         // (version marker to detect old rootfs that need upgrading)
         let version_marker = rootfs.join(".rootfs_version");
-        if !version_marker.exists() {
+        let marked = std::fs::read_to_string(&version_marker)
+            .is_ok_and(|version| !version.trim().is_empty());
+        if !marked {
             tracing::info!("Rootfs exists but lacks version marker - needs initial update");
             return false;
+        }
+
+        // Older builds wrote the marker even when the disk filled up while the
+        // rootfs was unpacked, so the marker alone does not prove much.
+        if !self.found_whole.load(Ordering::Relaxed) {
+            match broken_file(&rootfs) {
+                Ok(None) => self.found_whole.store(true, Ordering::Relaxed),
+                Ok(Some(file)) => {
+                    tracing::warn!(
+                        "/{file} in the rootfs at {} is missing or incomplete - it will be set up again",
+                        rootfs.display()
+                    );
+                    return false;
+                }
+                // Not a reason to delete the rootfs. The next call checks again.
+                Err(e) => tracing::warn!("Could not check the rootfs at {}: {e}", rootfs.display()),
+            }
         }
 
         true
@@ -267,6 +352,7 @@ impl RootfsManager {
 
         let setup = Self {
             config: self.config.clone(),
+            found_whole: self.found_whole.clone(),
             last_failure: self.last_failure.clone(),
         };
         run_detached(lock, async move {
@@ -341,9 +427,10 @@ impl RootfsManager {
         // re-provisions from scratch (and later bwrap spawns fail EPERM too).
         Self::make_owner_writable(&rootfs);
 
-        // Create version marker to indicate this rootfs has been updated
-        let version_marker = rootfs.join(".rootfs_version");
-        tokio::fs::write(&version_marker, "1\n").await?;
+        // The steps above tolerate a failed package update. Do not mark the
+        // rootfs complete if one left a file it needs incomplete.
+        mark_complete(&rootfs).await?;
+        self.found_whole.store(true, Ordering::Relaxed);
 
         tracing::info!("BlackArch rootfs setup complete");
 
@@ -451,32 +538,14 @@ impl RootfsManager {
                 &rootfs.to_string_lossy(),
                 "--no-same-owner",
             ]);
-            let output = extract(&mut tar).await?;
-            if output.exit_code != 0 {
-                tracing::warn!(
-                    "ALARM tar extraction exit code {} (usually harmless symlink perms): {}",
-                    output.exit_code,
-                    output.stderr.trim()
-                );
-            }
+            unpack(&mut tar, rootfs).await?;
             tokio::fs::remove_file(&tarball_path).await.ok();
 
             // Ensure the extracted tree is owner-writable (the archive root is
             // packed 0555; proot/bwrap and pacman need to write inside it).
             Self::make_owner_writable(rootfs);
 
-            if !rootfs.join("bin").join("bash").exists()
-                && !rootfs.join("usr").join("bin").join("bash").exists()
-            {
-                return Err(SandboxError::RootfsSetupFailed(
-                    "ALARM rootfs extraction incomplete - bash not found".to_string(),
-                ));
-            }
-            if !rootfs.join("usr").join("bin").join("pacman").exists() {
-                return Err(SandboxError::RootfsSetupFailed(
-                    "ALARM rootfs extraction incomplete - pacman not found".to_string(),
-                ));
-            }
+            check_usable(rootfs)?;
             tracing::info!("ALARM rootfs extraction completed successfully");
             return Ok(());
         }
@@ -498,16 +567,14 @@ impl RootfsManager {
         // Remove any leftover staging dir from a previous interrupted extract.
         // The archive nests everything under `root.x86_64/`, and re-extracting
         // over a leftover read-only `cadir` there fails (tar can't recreate the
-        // symlinks), so start from a clean staging dir every time.
-        if let Some(subdir) = extracted_subdir_for(false) {
-            let staging = self.config.data_dir.join(subdir);
-            if staging.exists() {
-                tracing::info!(
-                    "Removing stale extraction staging dir {}",
-                    staging.display()
-                );
-                Self::force_remove_dir_all(&staging);
-            }
+        // symlinks), so start from a clean staging dir every time. Remove an
+        // unusable rootfs too, so that the disk never has to hold both.
+        let staging = match extracted_subdir_for(false) {
+            Some(subdir) => self.config.data_dir.join(subdir),
+            None => rootfs.to_path_buf(),
+        };
+        for leftover in [staging.as_path(), rootfs] {
+            Self::force_remove_dir_all(leftover);
         }
 
         // --delay-directory-restore: the Arch bootstrap packs read-only dirs
@@ -528,10 +595,7 @@ impl RootfsManager {
             &self.config.data_dir.to_string_lossy(),
             "--no-same-owner",
         ]);
-        let output = extract(&mut tar).await?;
-        if output.exit_code != 0 {
-            tracing::warn!("Tar extraction completed with warnings (exit code {}), this is usually due to permission issues with symlinks that don't affect functionality: {}", output.exit_code, output.stderr.trim());
-        }
+        unpack(&mut tar, &staging).await?;
 
         // The archive packs its dirs (including the `root.x86_64` root itself)
         // as mode 0555 (read-only). This bites in THREE places, so restore
@@ -563,17 +627,7 @@ impl RootfsManager {
 
         tokio::fs::remove_file(&tarball_path).await.ok();
 
-        // Verify essential components were extracted
-        if !rootfs.join("bin").join("bash").exists() {
-            return Err(SandboxError::RootfsSetupFailed(
-                "Rootfs extraction incomplete - /bin/bash not found".to_string(),
-            ));
-        }
-        if !rootfs.join("usr").join("bin").join("pacman").exists() {
-            return Err(SandboxError::RootfsSetupFailed(
-                "Rootfs extraction incomplete - /usr/bin/pacman not found".to_string(),
-            ));
-        }
+        check_usable(rootfs)?;
 
         tracing::info!("Rootfs extraction completed successfully");
         Ok(())
@@ -1077,6 +1131,39 @@ async fn extract(tar: &mut Command) -> SandboxResult<ChildOutput> {
         })
 }
 
+/// Unpack the root filesystem with `tar`, which writes it to `into`.
+///
+/// Any error from tar is a failure. Both pinned archives unpack with exit code
+/// 0, and when a write fails tar leaves that file incomplete and goes on with
+/// the next one (pick#721). A partial tree is removed, so that it does not keep
+/// the disk full.
+async fn unpack(tar: &mut Command, into: &Path) -> SandboxResult<()> {
+    let result = extract(tar).await.and_then(|output| {
+        if output.exit_code == 0 {
+            return Ok(());
+        }
+        Err(SandboxError::RootfsSetupFailed(format!(
+            "could not unpack the root filesystem (tar exit code {}): {}",
+            output.exit_code,
+            first_tar_error(&output.stderr)
+        )))
+    });
+    if result.is_err() {
+        RootfsManager::force_remove_dir_all(into);
+    }
+    result
+}
+
+/// The first error in tar's stderr. A full disk gives one line per file, and
+/// both archives make GNU tar print a harmless note about a header keyword.
+fn first_tar_error(stderr: &str) -> &str {
+    stderr
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.contains("Ignoring unknown extended header"))
+        .unwrap_or("tar printed no error")
+}
+
 /// The proot command line for a setup step.
 fn proot_command(
     proot: &Path,
@@ -1196,9 +1283,135 @@ pub(super) async fn usable_cache(path: &Path, pin: &str) -> bool {
     }
 }
 
+/// Write a file at `path` that passes for a whole program.
+#[cfg(test)]
+pub(super) fn write_whole_elf(path: &Path) {
+    let mut elf = vec![0u8; 128];
+    elf[..6].copy_from_slice(b"\x7fELF\x02\x01");
+    elf[0x28] = 64; // section header table offset
+    elf[0x3a] = 64; // size of one entry
+    elf[0x3c] = 1; // number of entries
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, elf).unwrap();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A manager whose rootfs is complete as far as Pick can tell.
+    fn ready_rootfs() -> (tempfile::TempDir, RootfsManager) {
+        let dir = tempfile::tempdir().unwrap();
+        let config = SandboxConfig {
+            data_dir: dir.path().to_path_buf(),
+            ..SandboxConfig::default()
+        };
+        for file in ["bin/bash", "usr/bin/pacman", "usr/lib/libc.so.6"] {
+            write_whole_elf(&config.rootfs_dir().join(file));
+        }
+        std::fs::write(config.rootfs_dir().join(".rootfs_version"), "1\n").unwrap();
+        (dir, RootfsManager::new(config))
+    }
+
+    /// Cut the file at `path` to `len` bytes, as a write to a full disk does.
+    fn cut(path: &Path, len: u64) {
+        let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_len(len).unwrap();
+    }
+
+    /// The state from pick#721: an older build marked a rootfs complete after
+    /// the disk filled up while it was unpacked.
+    #[test]
+    fn a_marked_rootfs_with_a_broken_program_is_not_ready() {
+        for file in ["bin/bash", "usr/bin/pacman", "usr/lib/libc.so.6"] {
+            for len in [0, 32, 127] {
+                let (_dir, manager) = ready_rootfs();
+                cut(&manager.config.rootfs_dir().join(file), len);
+                assert!(!manager.is_ready(), "{file} cut to {len} bytes");
+            }
+        }
+        let (_dir, manager) = ready_rootfs();
+        assert!(manager.is_ready());
+    }
+
+    /// tar goes on after a failed write and exits 2 at the end.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_unpack_is_an_error_and_leaves_nothing_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let into = dir.path().join("rootfs");
+        let run = |code: i32| {
+            let mut tar = Command::new("sh");
+            tar.arg("-c").arg(format!(
+                "mkdir -p '{0}/usr/bin' && : > '{0}/usr/bin/bash'
+                 echo \"tar: Ignoring unknown extended header keyword 'x'\" >&2
+                 echo 'tar: usr/bin/bash: Cannot write: No space left on device' >&2
+                 echo 'tar: usr/bin/env: Cannot write: No space left on device' >&2
+                 exit {code}",
+                into.display()
+            ));
+            tar
+        };
+
+        let error = unpack(&mut run(2), &into).await.unwrap_err().to_string();
+        assert!(
+            error.ends_with("tar: usr/bin/bash: Cannot write: No space left on device"),
+            "{error}"
+        );
+        assert!(!into.exists());
+
+        unpack(&mut run(0), &into).await.unwrap();
+        assert!(into.exists());
+    }
+
+    /// The disk can also be full when the marker itself is written.
+    #[test]
+    fn an_empty_marker_does_not_count() {
+        let (_dir, manager) = ready_rootfs();
+        cut(&manager.config.rootfs_dir().join(".rootfs_version"), 0);
+        assert!(!manager.is_ready());
+    }
+
+    /// pacman rewrites these files when it upgrades them. A check at that
+    /// moment must not send a working rootfs through setup, which deletes it.
+    #[test]
+    fn a_rootfs_that_was_ready_stays_ready_while_a_file_is_rewritten() {
+        let (_dir, manager) = ready_rootfs();
+        assert!(manager.is_ready());
+        cut(&manager.config.rootfs_dir().join("bin/bash"), 0);
+        assert!(manager.is_ready());
+    }
+
+    /// A directory in place of the program cannot be read.
+    #[test]
+    fn a_read_error_does_not_condemn_a_working_rootfs() {
+        let (_dir, manager) = ready_rootfs();
+        let bash = manager.config.rootfs_dir().join("bin/bash");
+        std::fs::remove_file(&bash).unwrap();
+        std::fs::create_dir(&bash).unwrap();
+        assert!(manager.is_ready());
+
+        // The check was not settled by that, so real damage is still found.
+        std::fs::remove_dir(&bash).unwrap();
+        std::fs::write(&bash, "").unwrap();
+        assert!(!manager.is_ready());
+    }
+
+    #[tokio::test]
+    async fn only_a_usable_rootfs_is_marked_complete() {
+        let (_dir, manager) = ready_rootfs();
+        let rootfs = manager.config.rootfs_dir();
+        let marker = rootfs.join(".rootfs_version");
+        std::fs::remove_file(&marker).unwrap();
+
+        cut(&rootfs.join("usr/lib/libc.so.6"), 32);
+        assert!(mark_complete(&rootfs).await.is_err());
+        assert!(!marker.exists());
+
+        write_whole_elf(&rootfs.join("usr/lib/libc.so.6"));
+        mark_complete(&rootfs).await.unwrap();
+        assert!(manager.is_ready());
+    }
 
     fn args(command: &Command) -> Vec<String> {
         command
